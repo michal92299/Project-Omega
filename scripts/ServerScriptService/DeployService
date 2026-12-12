@@ -1,0 +1,173 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local GameConfig = require(Shared.GameConfig)
+
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local DeployRequest = Remotes:WaitForChild("DeployRequest")
+local GameState = Remotes:WaitForChild("GameState")
+
+local LOBBY_SPAWN = Vector3.new(0, 5, 0)
+
+-- // Scena lobby (Fortnite-style): sloty graczy na platformie LobbyStage
+-- gracze stoją obok siebie na scenie; każdy klient widzi siebie "na środku",
+-- bo kamera lobby skupia się na własnej postaci (LobbyClient)
+local STAGE_Y = 3 -- platforma kończy się na y≈1.65; zapas na osadzenie postaci
+local function lobbySlotFor(player: Player): CFrame
+	local plrs = Players:GetPlayers()
+	local idx = table.find(plrs, player) or 1
+	local n = math.max(#plrs, 1)
+	-- rozłóż graczy wzdłuz osi X na scenie (odstęp 6 studów, max 5 slotów)
+	local spread = math.min(n - 1, 4)
+	local offset = 0
+	if spread > 0 then
+		offset = ((idx - 1) / spread - 0.5) * (spread * 6)
+	end
+	-- postacie zwrócone w stronę -Z (tam stoi kamera lobby)
+	return CFrame.new(Vector3.new(offset, STAGE_Y, 0))
+end
+
+-- lista trybów multiplayer
+local MP_MODES = {TDM = true, DOM = true, SND = true, GUN = true, DUEL = true, WARZONE50 = true}
+
+local function categoryFor(mode: string): string
+	if mode == "Zombies" then return "Zombies" end
+	if mode == "BR" then return "BR" end
+	if MP_MODES[mode] then return "MP" end
+	return "Training"
+end
+
+DeployRequest.OnServerEvent:Connect(function(player, mode, gameType, squad)
+	if type(mode) ~= "string" then return end
+	if type(gameType) ~= "string" or not GameConfig.GetGameType(gameType) then gameType = "Unranked" end
+	if type(squad) ~= "string" then squad = "Solo" end
+
+	local category = categoryFor(mode)
+	player:SetAttribute("SelectedGameType", gameType)
+
+	-- Zombies: wybór składu z menu — SAM / Z BOTAMI występują OD RAZU (bez kolejki),
+	-- Z GRACZAMI trafia do kolejki matchmakingu
+	if category == "Zombies" and squad ~= "Players" then
+		local zmap = GameConfig.GetRandomMap("Zombies")
+		if not zmap then return end
+
+		player:SetAttribute("DeployedMode", "Zombies")
+		player:SetAttribute("DeployedMap", zmap.Id)
+
+		local zs = _G.ZombieService
+		if zs and not zs.isActive() then zs.setActive(true) end
+
+		if squad == "Bots" then
+			local bs = _G.BotService
+			if bs and bs.spawnBots then
+				task.spawn(function() bs.spawnBots(player, 4) end)
+			end
+		end
+
+		local zchar = player.Character
+		if zchar then
+			zchar:PivotTo(CFrame.new(zmap.Spawn))
+		end
+		GameState:FireClient(player, "Deployed", "Zombies", zmap.Id)
+		print("[DeployService] " .. player.Name .. " wystąpił w Zombies (" .. squad .. ") na mapie: " .. zmap.Name)
+		return
+	end
+
+	-- Battle Royale, Multiplayer i Zombies (z graczami) idą przez matchmaking (kolejka graczy)
+	if category == "BR" or category == "MP" or category == "Zombies" then
+		local mm = _G.MatchmakingService
+		if mm then
+			if category == "BR" then
+				mm.joinBR(player, gameType, squad)
+			elseif category == "MP" then
+				mm.joinMP(player, mode, gameType)
+			else
+				mm.joinZombies(player)
+			end
+		end
+		return
+	end
+
+	-- Strzelnica: gracz NIGDY nie ma własnej broni — broń bierze z gabloty;
+	-- max 20 graczy na jednej strzelnicy
+	if mode == "Range" then
+		local count = 0
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p:GetAttribute("DeployedMode") == "Range" then count += 1 end
+		end
+		if count >= 20 then
+			-- strzelnica pełna — wróć do menu
+			GameState:FireClient(player, "ReturnedToMenu")
+			return
+		end
+
+		local rmap = GameConfig.GetMap("Training_Classic")
+		if not rmap then return end
+
+		player:SetAttribute("DeployedMode", "Range")
+		player:SetAttribute("DeployedMap", rmap.Id)
+		player:SetAttribute("RangeWeapon", nil)
+
+		local rchar = player.Character
+		if rchar then
+			rchar:PivotTo(CFrame.new(rmap.Spawn))
+		end
+		GameState:FireClient(player, "Deployed", "Range", rmap.Id)
+		print("[DeployService] " .. player.Name .. " wystąpił na strzelnicy")
+		return
+	end
+
+	-- Training: mapa losowa, występ od razu
+	local map = GameConfig.GetRandomMap(category)
+	if not map then return end
+
+	player:SetAttribute("DeployedMode", category)
+	player:SetAttribute("DeployedMap", map.Id)
+
+	local character = player.Character
+	if character then
+		character:PivotTo(CFrame.new(map.Spawn))
+	end
+
+	-- klient: ukryj menu, pokaż HUD
+	GameState:FireClient(player, "Deployed", mode, map.Id)
+	print("[DeployService] " .. player.Name .. " wystąpił w trybie: " .. mode .. " (" .. gameType .. ") na mapie: " .. map.Name)
+end)
+
+-- // Śmierć / reset postaci => powrót do lobby i menu głównego
+local function onCharacterAdded(player, char)
+	-- odrodzenie po śmierci: jeśli gracz nie jest już wystąpiony, wraca do lobby
+	if not player:GetAttribute("DeployedMode") then
+		task.wait(0.1)
+		if char.Parent then
+			char:PivotTo(lobbySlotFor(player))
+		end
+	end
+
+	local humanoid = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 5)
+	if not humanoid then return end
+	humanoid.Died:Connect(function()
+		player:SetAttribute("DeployedMode", nil)
+		player:SetAttribute("DeployedMap", nil)
+		-- wyczyść broń z łupów BR, żeby nie wyciekała do innych trybów
+		player:SetAttribute("BRPrimary", nil)
+		player:SetAttribute("BRSecondary", nil)
+		-- broń testowa ze strzelnicy też nie wycieka poza strzelnicę
+		player:SetAttribute("RangeWeapon", nil)
+		-- klient: pokaż menu główne
+		GameState:FireClient(player, "ReturnedToMenu")
+		print("[DeployService] " .. player.Name .. " powraca do menu po śmierci")
+	end)
+end
+
+local function onPlayerAdded(player)
+	player.CharacterAdded:Connect(function(char)
+		onCharacterAdded(player, char)
+	end)
+end
+
+Players.PlayerAdded:Connect(onPlayerAdded)
+for _, p in ipairs(Players:GetPlayers()) do onPlayerAdded(p) end
+
+print("[DeployService] Aktywny")
