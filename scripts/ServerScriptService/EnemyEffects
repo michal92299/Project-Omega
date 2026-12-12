@@ -1,0 +1,178 @@
+
+local BLOOD_COLOR = Color3.fromRGB(110, 8, 8)
+
+local EnemyEffects = {}
+
+-- // Ragdoll: zamiana Motor6D na BallSocketConstraint — ciało opada naturalnie
+function EnemyEffects.ragdoll(model: Model)
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	if hum then
+		hum:SetStateEnabled(Enum.HumanoidStateType.GettingUp, false)
+		hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+		hum:ChangeState(Enum.HumanoidStateType.Physics)
+	end
+	for _, d in ipairs(model:GetDescendants()) do
+		if d:IsA("Motor6D") and d.Part0 and d.Part1 then
+			local a0 = Instance.new("Attachment")
+			a0.CFrame = d.C0
+			a0.Parent = d.Part0
+			local a1 = Instance.new("Attachment")
+			a1.CFrame = d.C1
+			a1.Parent = d.Part1
+			local b = Instance.new("BallSocketConstraint")
+			b.Attachment0 = a0
+			b.Attachment1 = a1
+			b.LimitsEnabled = true
+			b.TwistLimitsEnabled = true
+			b.UpperAngle = 45
+			b.Parent = d.Part0
+			d:Destroy()
+		end
+	end
+	for _, p in ipairs(model:GetDescendants()) do
+		if p:IsA("BasePart") then
+			p.CanCollide = true
+		end
+	end
+end
+
+-- // Rana w miejscu trafienia: rozbryzg + krwawienie + ciemny ślad
+function EnemyEffects.applyWound(part: BasePart, worldPos: Vector3)
+	if not part.Parent then return end
+	-- jednorazowy rozbryzg krwi
+	local att = Instance.new("Attachment")
+	att.Parent = part
+	att.WorldCFrame = CFrame.new(worldPos)
+	local burst = Instance.new("ParticleEmitter")
+	burst.Color = ColorSequence.new(BLOOD_COLOR)
+	burst.Lifetime = NumberRange.new(0.15, 0.45)
+	burst.Speed = NumberRange.new(3, 12)
+	burst.SpreadAngle = Vector2.new(75, 75)
+	burst.Size = NumberSequence.new(0.18)
+	burst.Acceleration = Vector3.new(0, -30, 0)
+	burst.Parent = att
+	burst:Emit(18)
+	task.delay(1.5, function()
+		if att.Parent then att:Destroy() end
+	end)
+
+	-- widoczna rana (ciemny ślad) przyspawany do trafionej części
+	local wound = Instance.new("Part")
+	wound.Name = "WoundMark"
+	wound.Shape = Enum.PartType.Ball
+	wound.Size = Vector3.new(0.22, 0.22, 0.22)
+	wound.Color = BLOOD_COLOR
+	wound.Material = Enum.Material.SmoothPlastic
+	wound.CanCollide = false
+	wound.CanQuery = false
+	wound.CanTouch = false
+	wound.CastShadow = false
+	wound.Massless = true
+	wound.CFrame = CFrame.new(worldPos)
+	wound.Parent = part
+	local weld = Instance.new("WeldConstraint")
+	weld.Part0 = part
+		weld.Part1 = wound
+		weld.Parent = wound
+
+	-- powolne krwawienie z rany (dopóki model istnieje)
+	local drip = Instance.new("ParticleEmitter")
+	drip.Color = ColorSequence.new(BLOOD_COLOR)
+	drip.Lifetime = NumberRange.new(0.3, 0.7)
+	drip.Speed = NumberRange.new(0, 1)
+	drip.SpreadAngle = Vector2.new(10, 10)
+	drip.Size = NumberSequence.new(0.1)
+	drip.Rate = 4
+	drip.Acceleration = Vector3.new(0, -20, 0)
+	drip.Parent = wound
+end
+
+-- // Kałuża krwi pod martwym ciałem (rosnąca, znika po chwili)
+function EnemyEffects.bloodPool(model: Model)
+	local pivot = model:GetPivot().Position
+	-- znajdź ziemię pod ciałem
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	local exclude = {}
+	for _, p in ipairs(model:GetDescendants()) do
+		if p:IsA("BasePart") then table.insert(exclude, p) end
+	end
+	params.FilterDescendantsInstances = exclude
+	local result = workspace:Raycast(pivot, Vector3.new(0, -8, 0), params)
+	local groundY = result and result.Position.Y or (pivot.Y - 2)
+
+	local pool = Instance.new("Part")
+	pool.Name = "BloodPool"
+	pool.Shape = Enum.PartType.Cylinder
+	pool.Size = Vector3.new(0.05, 1, 1)
+	pool.Color = BLOOD_COLOR
+	pool.Material = Enum.Material.SmoothPlastic
+	pool.Anchored = true
+	pool.CanCollide = false
+	pool.CanQuery = false
+	pool.CanTouch = false
+	pool.CastShadow = false
+	pool.CFrame = CFrame.new(pivot.X, groundY + 0.03, pivot.Z) * CFrame.Angles(0, 0, math.rad(90))
+	pool.Parent = workspace
+	task.spawn(function()
+		for i = 1, 20 do
+			local d = 1 + i * 0.22
+			pool.Size = Vector3.new(0.05, d, d)
+			pool.CFrame = CFrame.new(pivot.X, groundY + 0.03, pivot.Z) * CFrame.Angles(0, 0, math.rad(90))
+			task.wait(0.15)
+		end
+		for i = 1, 10 do
+			pool.Transparency = i / 10
+			task.wait(0.3)
+		end
+		pool:Destroy()
+	end)
+end
+
+-- // Animacje idle/walk dla NPC (serwer) + stop po śmierci
+function EnemyEffects.setupAnimations(model: Model, opts: {Idle: number?, Walk: number?})
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	if not hum then return end
+	local animator = hum:FindFirstChildOfClass("Animator")
+	if not animator then
+		animator = Instance.new("Animator")
+		animator.Parent = hum
+	end
+	local tracks = {}
+	local function load(key: string, id: number?)
+		if not id then return end
+		local anim = Instance.new("Animation")
+		anim.AnimationId = "rbxassetid://" .. tostring(id)
+		local ok, track = pcall(function() return animator:LoadAnimation(anim) end)
+		if ok and track then
+			track.Looped = true
+			tracks[key] = track
+		end
+	end
+	load("Idle", opts.Idle or 507766388)
+	load("Walk", opts.Walk or 913402848)
+	if tracks.Idle then tracks.Idle:Play(0.2) end
+	hum.Running:Connect(function(speed)
+		local walk, idle = tracks.Walk, tracks.Idle
+		if not walk or not idle then return end
+		if speed > 0.5 then
+			if not walk.IsPlaying then
+				walk:Play(0.15)
+				idle:Stop(0.15)
+			end
+			walk:AdjustSpeed(math.clamp(speed / 16, 0.5, 2))
+		else
+			if not idle.IsPlaying then
+				idle:Play(0.2)
+				walk:Stop(0.2)
+			end
+		end
+	end)
+	hum.Died:Connect(function()
+		for _, t in pairs(tracks) do
+			pcall(function() t:Stop(0.1) end)
+		end
+	end)
+end
+
+return EnemyEffects
