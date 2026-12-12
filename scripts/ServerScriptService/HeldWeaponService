@@ -1,0 +1,219 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local GameConfig = require(Shared.GameConfig)
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local EquipWeapon = Remotes:WaitForChild("EquipWeapon")
+
+local WeaponModels = ReplicatedStorage:FindFirstChild("WeaponModels")
+
+-- docelowa długość broni w studach (spójna z viewmodelem klienta)
+local TARGET_LEN = {
+	Vanguard = 2.6, Spectre = 2.0, Warden = 2.5, Bastion = 2.8, Longshot = 3.0, Sidewinder = 0.9,
+}
+
+-- orientacja chwytu w przestrzeni dłoni: oś X modelu (lufa) -> -Y dłoni
+-- (kierunek palców / do przodu), góra modelu (+Y) -> góra postaci (-Z dłoni)
+local GRIP_ROT = CFrame.fromMatrix(Vector3.zero, Vector3.new(0, -1, 0), Vector3.new(0, 0, -1))
+
+local function attachWeapon(character: Model, weaponId: string)
+	-- usuń stary model
+	local old = character:FindFirstChild("HeldWeapon")
+	if old then old:Destroy() end
+
+	local weapon = GameConfig.GetWeapon(weaponId)
+	if not weapon then return end
+
+	-- nowe bronie mogą współdzielić mesh (ModelId) i mieć własny kolor (Tint)
+	local modelId = weapon.ModelId or weaponId
+	local tpl = WeaponModels and WeaponModels:FindFirstChild(modelId)
+	if not tpl then return end
+
+	-- prawa dłoń (R15) lub prawe ramię (R6)
+	local hand = character:FindFirstChild("RightHand") or character:FindFirstChild("Right Arm")
+	if not hand then return end
+
+	local model = tpl:Clone()
+	model.Name = "HeldWeapon"
+
+	if weapon.Tint then
+		for _, c in ipairs(model:GetDescendants()) do
+			if c:IsA("BasePart") then c.Color = weapon.Tint end
+		end
+	end
+
+	-- skaluj do docelowej długości (długość broni wzdłuż osi X)
+	-- UWAGA: ScaleTo ustawia skalę ABSOLUTNĄ — szablony mają już skalę bazową
+	-- (~4x), więc trzeba przemnożyć: inaczej broń KURCZY się do ~0.6 studa
+	local _, bounds = model:GetBoundingBox()
+	local len = TARGET_LEN[modelId] or TARGET_LEN[weaponId] or 1.6
+	if bounds.X > 0.01 then
+		model:ScaleTo(model:GetScale() * len / bounds.X)
+	end
+
+	-- chwyt: część "Handle" (grip) lub największa część
+	local handle
+	for _, c in ipairs(model:GetDescendants()) do
+		if c.Name == "Handle" and c:IsA("BasePart") then
+			handle = c
+			break
+		end
+	end
+	if not handle then
+		local handleVol = -1
+		for _, c in ipairs(model:GetDescendants()) do
+			if c:IsA("BasePart") then
+				local vol = c.Size.X * c.Size.Y * c.Size.Z
+				if vol > handleVol then
+					handle, handleVol = c, vol
+				end
+			end
+		end
+	end
+	if not handle then model:Destroy() return end
+
+	for _, c in ipairs(model:GetDescendants()) do
+		if c:IsA("BasePart") then
+			-- KLUCZOWE: odkotwicz części (szablon ma Anchored=true, inaczej
+			-- broń zamarłaby w powietrzu zamiast podążać za ręką)
+			c.Anchored = false
+			c.CanCollide = false
+			c.CanQuery = false
+			c.CanTouch = false
+			c.Massless = true
+		end
+	end
+
+	-- klasa broni dla WeaponPoseClient: realistyczna pozycja rąk liczona
+	-- na kliencie co klatkę (działa w 1./3. osobie i w oczach innych graczy,
+	-- ręce nie machają przy chodzeniu — patrz StarterPlayerScripts.WeaponPoseClient)
+	local style = (weapon.Slot == "Secondary") and "Sidearm" or "Rifle"
+	model:SetAttribute("WeaponClass", style)
+
+	-- pozycja broni względem dłoni: rotacja liczona wg OSI MODELU, nie części
+	-- Handle (meshe mają własną rotację ~65°, przez którą broń wchodziła w
+	-- sylwetkę): oś X modelu (lufa) -> -Y dłoni (kierunek palców / celowania),
+	-- oś Y modelu (celowniki) -> -Z dłoni (góra), oś Z -> +X dłoni.
+	local rotModel = hand.CFrame.Rotation * GRIP_ROT
+	-- punkt chwytu wzdłuż osi modelu: ~35% długości od tylnej krawędzi
+	-- (kolba kończy się przy ramieniu, lufa wystaje przed dłoń, a nie odwrotnie)
+	local _, bbSize = model:GetBoundingBox()
+	local rel = model:GetPivot():Inverse() * handle.CFrame
+	local gripLocal = Vector3.new(-bbSize.X * 0.15, rel.Y, rel.Z)
+	local palm = hand.CFrame:PointToWorldSpace(Vector3.new(-0.05, -0.1, 0.05))
+	local pivotPos = palm - rotModel * gripLocal
+	model:PivotTo(CFrame.new(pivotPos) * rotModel)
+
+	-- przyspawanie do dłoni
+	local weld = Instance.new("WeldConstraint")
+	weld.Name = "HandWeld"
+	weld.Part0 = hand
+	weld.Part1 = handle
+	weld.Parent = handle
+
+	-- spawanie reszty części broni (Body/Barrel/Magazine/Stock/Sight) z chwytem —
+	-- szablon nie ma weldów, bez tego części odpadają od broni w 3. osobie
+	for _, c in ipairs(model:GetDescendants()) do
+		if c:IsA("BasePart") and c ~= handle then
+			local w = Instance.new("WeldConstraint")
+			w.Name = "PartWeld"
+			w.Part0 = handle
+			w.Part1 = c
+			w.Parent = c
+		end
+	end
+
+	model.Parent = character
+end
+
+-- // Zmiana broni zgłoszona przez klienta
+EquipWeapon.OnServerEvent:Connect(function(player, weaponId)
+	if type(weaponId) ~= "string" then return end
+	local char = player.Character
+
+	-- pusty id = zdjęcie broni (np. Battle Royale bez łupów)
+	if weaponId == "" then
+		if char then
+			local old = char:FindFirstChild("HeldWeapon")
+			if old then old:Destroy() end
+		end
+		return
+	end
+
+	local weapon = GameConfig.GetWeapon(weaponId)
+	if not weapon then return end
+
+	-- walidacja: loadout z profilu LUB sloty BR (broń podniesiona z łupów)
+	local ps = _G.ProfileService
+	local okToEquip = false
+	if ps and ps.GetProfile then
+		local profile = ps.GetProfile(player)
+		if profile and profile.Loadouts then
+			okToEquip = (profile.Loadouts.Primary == weaponId) or (profile.Loadouts.Secondary == weaponId)
+		end
+	end
+	if not okToEquip then
+		okToEquip = (player:GetAttribute("BRPrimary") == weaponId)
+			or (player:GetAttribute("BRSecondary") == weaponId)
+	end
+	-- strzelnica: broń testowa z gabloty (atrybut RangeWeapon)
+	if not okToEquip then
+		okToEquip = (player:GetAttribute("DeployedMode") == "Range")
+			and (player:GetAttribute("RangeWeapon") == weaponId)
+	end
+	if not okToEquip then return end
+	if char then
+		attachWeapon(char, weaponId)
+	end
+end)
+
+-- // Wyposażenie broni przy wystąpieniu / odrodzeniu postaci
+local function onCharacter(player: Player, char: Model)
+	-- poczekaj chwilę na dłoń (R15 ładuje się od razu, ale na wszelki wypadek)
+	local hand = char:WaitForChild("RightHand", 5) or char:WaitForChild("Right Arm", 5)
+	if not hand then return end
+	-- Battle Royale: broń wyłącznie z łupów (na starcie meczu gracz nie ma broni)
+	if player:GetAttribute("DeployedMode") == "BR" then
+		local brWeapon = player:GetAttribute("BRPrimary") or player:GetAttribute("BRSecondary")
+		if typeof(brWeapon) == "string" then
+			attachWeapon(char, brWeapon)
+		end
+		return
+	end
+
+	-- Strzelnica: broń wyłącznie z gabloty (na starcie gracz nie ma broni)
+	if player:GetAttribute("DeployedMode") == "Range" then
+		local rangeWeapon = player:GetAttribute("RangeWeapon")
+		if typeof(rangeWeapon) == "string" then
+			attachWeapon(char, rangeWeapon)
+		end
+		return
+	end
+
+	-- domyślnie broń podstawowa z loadoutu
+	local weaponId = "Vanguard"
+	local ps = _G.ProfileService
+	if ps and ps.GetProfile then
+		local profile = ps.GetProfile(player)
+		if profile and profile.Loadouts and profile.Loadouts.Primary then
+			weaponId = profile.Loadouts.Primary
+		end
+	end
+	-- broń tylko dla wystąpionych graczy; w lobby też pokaż (wygląda poważniej)
+	attachWeapon(char, weaponId)
+end
+
+Players.PlayerAdded:Connect(function(player)
+	player.CharacterAdded:Connect(function(char)
+		task.spawn(onCharacter, player, char)
+	end)
+end)
+for _, p in ipairs(Players:GetPlayers()) do
+	if p.Character then task.spawn(onCharacter, p, p.Character) end
+	p.CharacterAdded:Connect(function(char)
+		task.spawn(onCharacter, p, char)
+	end)
+end
+
+print("[HeldWeaponService] Aktywny")
