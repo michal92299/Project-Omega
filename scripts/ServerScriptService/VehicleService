@@ -1,0 +1,314 @@
+local RunService = game:GetService("RunService")
+
+local CAR_SPEED = 55
+local CAR_TURN = 1.8
+local HELI_SPEED = 60
+local HELI_TURN = 1.2
+local HELI_HOVER = 14
+
+local vehiclesFolder = nil
+
+-- // Pomocnicze
+local function newPart(name, size, color, material, parent)
+	local p = Instance.new("Part")
+	p.Name = name
+	p.Size = size
+	p.Color = color
+	p.Material = material or Enum.Material.SmoothPlastic
+	p.Anchored = false
+	p.Parent = parent
+	return p
+end
+
+local function weld(root, part)
+	local w = Instance.new("WeldConstraint")
+	w.Part0 = root
+	w.Part1 = part
+	w.Parent = part
+end
+
+local function surfaceY(x, z, exclude)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = exclude or {}
+	local ray = workspace:Raycast(Vector3.new(x, 500, z), Vector3.new(0, -1000, 0), params)
+	return ray and ray.Position.Y or 0
+end
+
+-- // Samochód — podwozie + kabina + koła na zawiasach (silnik tylko wizualny)
+local function buildCar()
+	local model = Instance.new("Model")
+	model.Name = "BR_Car"
+	model:SetAttribute("Kind", "Car")
+
+	local body = Color3.fromRGB(120, 128, 140)
+	local dark = Color3.fromRGB(40, 44, 52)
+
+	local chassis = newPart("Chassis", Vector3.new(5, 1.2, 11), body, Enum.Material.Metal, model)
+	chassis.CustomPhysicalProperties = PhysicalProperties.new(1.5, 0.5, 0.3)
+	model.PrimaryPart = chassis
+
+	local cabin = newPart("Cabin", Vector3.new(4, 1.6, 5), dark, Enum.Material.Glass, model)
+	cabin.Transparency = 0.5
+	cabin.CanCollide = false
+	cabin.CFrame = chassis.CFrame * CFrame.new(0, 1.4, 0.5)
+	weld(chassis, cabin)
+
+	for _, bz in ipairs({-5.8, 5.8}) do
+		local bumper = newPart("Bumper", Vector3.new(5, 1, 1), dark, Enum.Material.Metal, model)
+		bumper.CanCollide = false
+		bumper.CFrame = chassis.CFrame * CFrame.new(0, -0.1, bz)
+		weld(chassis, bumper)
+	end
+
+	-- reflektory
+	for _, lx in ipairs({-1.6, 1.6}) do
+		local light = newPart("Headlight", Vector3.new(0.8, 0.3, 0.3), Color3.fromRGB(255, 240, 180), Enum.Material.Neon, model)
+		light.CanCollide = false
+		light.CFrame = chassis.CFrame * CFrame.new(lx, 0.3, -5.4)
+		weld(chassis, light)
+	end
+
+	-- koła (kule) na zawiasach silnikowych — obrót wizualny, jazda z velocity
+	local wheelOffsets = {
+		Vector3.new(-2.7, -0.7, -3.6),
+		Vector3.new(2.7, -0.7, -3.6),
+		Vector3.new(-2.7, -0.7, 3.6),
+		Vector3.new(2.7, -0.7, 3.6),
+	}
+	for _, off in ipairs(wheelOffsets) do
+		local wheel = newPart("Wheel", Vector3.new(2.4, 2.4, 2.4), Color3.fromRGB(25, 25, 28), Enum.Material.SmoothPlastic, model)
+		wheel.Shape = Enum.PartType.Ball
+		wheel.CFrame = chassis.CFrame * CFrame.new(off)
+		wheel.CustomPhysicalProperties = PhysicalProperties.new(0.7, 0.3, 0.3)
+
+		local a0 = Instance.new("Attachment")
+		a0.CFrame = CFrame.new(off)
+		a0.Parent = chassis
+		local a1 = Instance.new("Attachment")
+		a1.Parent = wheel
+		local hinge = Instance.new("HingeConstraint")
+		hinge.Attachment0 = a0
+		hinge.Attachment1 = a1
+		hinge.ActuatorType = Enum.ActuatorType.Motor
+		hinge.MotorMaxTorque = 80
+		hinge.AngularVelocity = 0
+		hinge.Parent = wheel
+	end
+
+	local seat = Instance.new("VehicleSeat")
+	seat.Name = "Seat"
+	seat.Size = Vector3.new(2.2, 0.5, 2.2)
+	seat.Color = dark
+	seat.Material = Enum.Material.Fabric
+	seat.CanCollide = false
+	seat.CFrame = chassis.CFrame * CFrame.new(0, 0.85, -0.5)
+	seat.Parent = model
+	weld(chassis, seat)
+
+	return model
+end
+
+-- // Helikopter — kadłub, wirnik główny (zawsze się kręci), płozy
+local function buildHeli()
+	local model = Instance.new("Model")
+	model.Name = "BR_Heli"
+	model:SetAttribute("Kind", "Heli")
+
+	local grey = Color3.fromRGB(90, 100, 110)
+	local dark = Color3.fromRGB(40, 44, 52)
+	local accent = Color3.fromRGB(200, 60, 60)
+
+	local body = newPart("Chassis", Vector3.new(5, 2.6, 8), grey, Enum.Material.Metal, model)
+	body.Anchored = true -- zaparkowany helikopter nie spada
+	model.PrimaryPart = body
+
+	local canopy = newPart("Canopy", Vector3.new(4, 2, 3), dark, Enum.Material.Glass, model)
+	canopy.Transparency = 0.4
+	canopy.CanCollide = false
+	canopy.CFrame = body.CFrame * CFrame.new(0, 1.6, -2.2)
+	weld(body, canopy)
+
+	local boom = newPart("Boom", Vector3.new(1.2, 1.2, 7), grey, Enum.Material.Metal, model)
+	boom.CanCollide = false
+	boom.CFrame = body.CFrame * CFrame.new(0, 0.6, 7)
+	weld(body, boom)
+
+	local fin = newPart("Fin", Vector3.new(0.4, 2.4, 2), accent, Enum.Material.Metal, model)
+	fin.CanCollide = false
+	fin.CFrame = body.CFrame * CFrame.new(0, 2, 10)
+	weld(body, fin)
+
+	-- płozy
+	for _, x in ipairs({-2, 2}) do
+		local skid = newPart("Skid", Vector3.new(0.4, 0.4, 6), dark, Enum.Material.Metal, model)
+		skid.CFrame = body.CFrame * CFrame.new(x, -1.8, 0)
+		weld(body, skid)
+		local strut = newPart("Strut", Vector3.new(0.4, 1.6, 0.4), dark, Enum.Material.Metal, model)
+		strut.CFrame = body.CFrame * CFrame.new(x, -1, 0)
+		weld(body, strut)
+	end
+
+	-- wirnik główny na zawiasie silnikowym
+	local rotorHub = newPart("RotorHub", Vector3.new(1, 0.6, 1), dark, Enum.Material.Metal, model)
+	rotorHub.CanCollide = false
+	rotorHub.CFrame = body.CFrame * CFrame.new(0, 2.2, 0)
+	local a0 = Instance.new("Attachment")
+	a0.CFrame = CFrame.new(0, 2.5, 0)
+	a0.Parent = body
+	local a1 = Instance.new("Attachment")
+	a1.Parent = rotorHub
+	local hinge = Instance.new("HingeConstraint")
+	hinge.Attachment0 = a0
+	hinge.Attachment1 = a1
+	hinge.ActuatorType = Enum.ActuatorType.Motor
+	hinge.MotorMaxTorque = 10000
+	hinge.AngularVelocity = 12
+	hinge.Parent = rotorHub
+
+	local blade1 = newPart("Blade", Vector3.new(1, 0.2, 22), dark, Enum.Material.Metal, model)
+	blade1.CanCollide = false
+	blade1.CFrame = rotorHub.CFrame
+	local blade2 = newPart("Blade", Vector3.new(22, 0.2, 1), dark, Enum.Material.Metal, model)
+	blade2.CanCollide = false
+	blade2.CFrame = rotorHub.CFrame
+	weld(rotorHub, blade1)
+	weld(rotorHub, blade2)
+
+	local seat = Instance.new("VehicleSeat")
+	seat.Name = "Seat"
+	seat.Size = Vector3.new(2.4, 0.5, 2.4)
+	seat.Color = dark
+	seat.Material = Enum.Material.Fabric
+	seat.CanCollide = false
+	seat.CFrame = body.CFrame * CFrame.new(0, 1.5, 0)
+	seat.Parent = model
+	weld(body, seat)
+
+	return model
+end
+
+-- // Sterowanie pojazdami (jedna pętla serwerowa)
+RunService.Heartbeat:Connect(function(dt)
+	if not vehiclesFolder or not vehiclesFolder.Parent then return end
+	for _, model in ipairs(vehiclesFolder:GetChildren()) do
+		local chassis = model:FindFirstChild("Chassis")
+		local seat = model:FindFirstChild("Seat")
+		if not (chassis and seat and seat:IsA("VehicleSeat")) then continue end
+
+		if seat.Occupant then
+			local kind = model:GetAttribute("Kind")
+			local look = chassis.CFrame.LookVector
+			local flat = Vector3.new(look.X, 0, look.Z)
+			if flat.Magnitude > 0.01 then flat = flat.Unit end
+			local throttle, steer = seat.Throttle, seat.Steer
+
+			if kind == "Heli" then
+				if chassis.Anchored then
+					chassis.Anchored = false
+					pcall(function() chassis:SetNetworkOwner(nil) end)
+				end
+				-- utrzymuj stałą wysokość nad terenem
+				local params = RaycastParams.new()
+				params.FilterType = Enum.RaycastFilterType.Exclude
+				params.FilterDescendantsInstances = {model, vehiclesFolder}
+				local ray = workspace:Raycast(chassis.Position, Vector3.new(0, -500, 0), params)
+				local targetY = ray and (ray.Position.Y + HELI_HOVER) or chassis.Position.Y
+				local vy = math.clamp((targetY - chassis.Position.Y) * 2, -30, 25)
+				local target = flat * (throttle * HELI_SPEED) + Vector3.new(0, vy, 0)
+				chassis.AssemblyLinearVelocity = chassis.AssemblyLinearVelocity:Lerp(target, math.clamp(dt * 3, 0, 1))
+				chassis.AssemblyAngularVelocity = Vector3.new(0, -steer * HELI_TURN, 0)
+			else
+				local v = chassis.AssemblyLinearVelocity
+				local fwdSpeed = flat:Dot(v)
+				local target = flat * (throttle * CAR_SPEED)
+				chassis.AssemblyLinearVelocity = v:Lerp(Vector3.new(target.X, v.Y, target.Z), math.clamp(dt * 4, 0, 1))
+				local dirSign = fwdSpeed >= -1 and 1 or -1
+				chassis.AssemblyAngularVelocity = Vector3.new(0, -steer * CAR_TURN * dirSign, 0)
+				-- wizualny obrót kół
+				for _, wh in ipairs(model:GetChildren()) do
+					if wh.Name == "Wheel" then
+						local h = wh:FindFirstChildOfClass("HingeConstraint")
+						if h then h.AngularVelocity = -fwdSpeed / 1.2 end
+					end
+				end
+			end
+		else
+			-- helikopter bez pilota: zaparkuj w miejscu
+			if model:GetAttribute("Kind") == "Heli" and chassis and not chassis.Anchored then
+				chassis.Anchored = true
+			end
+		end
+	end
+end)
+
+-- // Rozrzuć pojazdy po mieście
+local function clearVehicles()
+	if vehiclesFolder then
+		vehiclesFolder:Destroy()
+		vehiclesFolder = nil
+	end
+end
+
+local function spawnVehicles()
+	clearVehicles()
+	local city = workspace:FindFirstChild("BR_City")
+	if not city then return end
+
+	vehiclesFolder = Instance.new("Folder")
+	vehiclesFolder.Name = "BR_Vehicles"
+
+	-- samochody na drogach (co druga, max 10)
+	local roads = {}
+	for _, d in ipairs(city:GetChildren()) do
+		if d:IsA("BasePart") and (string.match(d.Name, "^RoadX") or string.match(d.Name, "^RoadZ")) then
+			table.insert(roads, d)
+		end
+	end
+	local carCount = 0
+	for i, road in ipairs(roads) do
+		if carCount >= 10 then break end
+		if i % 2 == 1 then
+				local car = buildCar()
+			local yaw = string.match(road.Name, "^RoadX") and -90 or 0
+			local y = surfaceY(road.Position.X, road.Position.Z, {vehiclesFolder}) + 2.0
+			car:PivotTo(CFrame.new(road.Position.X, y, road.Position.Z) * CFrame.Angles(0, math.rad(yaw + math.random(-10, 10)), 0))
+			car.Parent = vehiclesFolder
+			carCount += 1
+		end
+	end
+
+	-- helikoptery: plac centralny + okolice wież (max 3)
+	local spots = {}
+	local plaza = city:FindFirstChild("CentralPlaza")
+	if plaza then table.insert(spots, plaza.Position) end
+	for _, name in ipairs({"Tower1", "Tower2", "Tower3"}) do
+		local t = city:FindFirstChild(name)
+		if t then table.insert(spots, t.Position + Vector3.new(25, 0, 25)) end
+	end
+	local heliCount = 0
+	for _, pos in ipairs(spots) do
+		if heliCount >= 3 then break end
+		local heli = buildHeli()
+		local y = surfaceY(pos.X, pos.Z, {vehiclesFolder}) + 2.2
+		heli:PivotTo(CFrame.new(pos.X, y, pos.Z) * CFrame.Angles(0, math.rad(math.random(0, 3) * 90), 0))
+		heli.Parent = vehiclesFolder
+		heliCount += 1
+	end
+
+	vehiclesFolder.Parent = workspace
+	for _, model in ipairs(vehiclesFolder:GetChildren()) do
+		local ch = model:FindFirstChild("Chassis")
+		if ch and not ch.Anchored then
+			pcall(function() ch:SetNetworkOwner(nil) end)
+		end
+	end
+	print("[VehicleService] Rozstawiono pojazdy: " .. carCount .. " aut, " .. heliCount .. " helikopterów")
+end
+
+_G.VehicleService = {
+	spawnVehicles = spawnVehicles,
+	clearVehicles = clearVehicles,
+}
+
+print("[VehicleService] Aktywny")
