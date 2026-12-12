@@ -1,0 +1,484 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerStorage = game:GetService("ServerStorage")
+local PathfindingService = game:GetService("PathfindingService")
+
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local GameConfig = require(Shared.GameConfig)
+local BleedEffects = require(script.Parent:WaitForChild("BleedEffects"))
+
+local ZOMBIE_TPL = ServerStorage.EnemyTemplates.ZombieR15
+local Sounds = Shared:FindFirstChild("Sounds")
+
+-- pozycyjny dźwięk zombie (3D, słychać w pobliżu)
+local function playZombieSound(soundName, atPart)
+	local template = Sounds and Sounds:FindFirstChild(soundName)
+	if not template then return end
+	local s = template:Clone()
+	s.Volume = 0.6
+	s.RollOffMode = Enum.RollOffMode.InverseTapered
+	s.RollOffMinDistance = 8
+	s.RollOffMaxDistance = 80
+	s.Parent = atPart
+	s:Play()
+	s.Ended:Once(function() s:Destroy() end)
+end
+
+local SPAWN_OFFSETS = {
+	Vector3.new(-50, 0, -50), Vector3.new(50, 0, -50), Vector3.new(-50, 0, 50), Vector3.new(50, 0, 50),
+	Vector3.new(0, 0, -55), Vector3.new(-55, 0, 0), Vector3.new(55, 0, 0),
+}
+
+-- nazwy części ciała R15 (do kolorowania wariantów)
+local R15_BODY_PARTS = {
+	"Head", "UpperTorso", "LowerTorso",
+	"LeftUpperArm", "LeftLowerArm", "LeftHand",
+	"RightUpperArm", "RightLowerArm", "RightHand",
+	"LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
+	"RightUpperLeg", "RightLowerLeg", "RightFoot",
+}
+
+-- // Warianty zombie: różne statystyki + wygląd
+local VARIANTS = {
+	Normal = {
+		hpMul = 1, speedMul = 1, damage = 20, scale = 1, color = nil,
+	},
+	Runner = {
+		hpMul = 0.55, speedMul = 1.75, damage = 12, scale = 0.92,
+		color = Color3.fromRGB(190, 60, 60),
+	},
+	Tank = {
+		hpMul = 3.5, speedMul = 0.55, damage = 45, scale = 1.3,
+		color = Color3.fromRGB(85, 110, 70),
+	},
+	Explosive = {
+		hpMul = 0.8, speedMul = 1.25, damage = 8, scale = 1,
+		color = Color3.fromRGB(255, 170, 40), explodes = true,
+	},
+}
+
+-- zasięg, w którym zombie zauważa gracza (poza nim — błądzi)
+local AGGRO_RANGE = 60
+-- atak w zwarciu: dystans, windup i cooldown (zombie nie wchodzi w gracza, widać zamach)
+local ATTACK_RANGE = 5
+local ATTACK_WINDUP = 0.4
+local ATTACK_COOLDOWN = 1.1
+
+-- wybór wariantu zależny od fali (im wyższa fala, tym więcej specjalnych)
+local function pickVariant(w)
+	if w >= 2 and math.random() < math.min(0.15 + (w - 2) * 0.03, 0.30) then
+		return "Runner"
+	end
+	if w >= 4 and math.random() < math.min(0.08 + (w - 4) * 0.02, 0.20) then
+		return "Tank"
+	end
+	if w >= 3 and math.random() < math.min(0.10 + (w - 3) * 0.02, 0.18) then
+		return "Explosive"
+	end
+	return "Normal"
+end
+
+local wave = 0
+local zombiesAlive = 0
+local zombiesToSpawn = 0
+local spawnTimer = 0
+local active = false
+
+if not Remotes:FindFirstChild("ZombieWave") then
+	local r = Instance.new("RemoteEvent")
+	r.Name = "ZombieWave"
+	r.Parent = Remotes
+end
+
+local function zombieHealthForWave(w)
+	return 100 + (w - 1) * 40
+end
+
+local function zombieSpeedForWave(w)
+	return math.min(8 + w * 0.5, 16)
+end
+
+-- // Dynamiczny origin: wyspa aktualnie wybranej mapy Zombies
+local function currentSpawnOrigin()
+	for _, plr in ipairs(Players:GetPlayers()) do
+		local char = plr.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		if hrp and plr:GetAttribute("DeployedMap") then
+			local map = GameConfig.GetMap(plr:GetAttribute("DeployedMap"))
+			if map and map.Category == "Zombies" and map.Spawn then
+				return map.Spawn
+			end
+		end
+	end
+	local fallback = GameConfig.GetMapsByCategory("Zombies")[1]
+	return (fallback and fallback.Spawn) or Vector3.new(12000, 3, 440)
+end
+
+-- // Wybuch zombie wybuchowego: obrażenia obszarowe + wizualizacja
+local function explodeZombie(atPos)
+	-- kula ognia (wizual)
+	local ball = Instance.new("Part")
+	ball.Shape = Enum.PartType.Ball
+	ball.Material = Enum.Material.Neon
+	ball.Color = Color3.fromRGB(255, 140, 40)
+	ball.Anchored = true
+	ball.CanCollide = false
+	ball.CanQuery = false
+	ball.CanTouch = false
+	ball.CastShadow = false
+	ball.Size = Vector3.new(4, 4, 4)
+	ball.CFrame = CFrame.new(atPos)
+	ball.Transparency = 0.2
+	ball.Parent = workspace
+	task.spawn(function()
+		for i = 1, 10 do
+			ball.Size = Vector3.new(4 + i * 2.2, 4 + i * 2.2, 4 + i * 2.2)
+			ball.Transparency = 0.2 + i * 0.08
+			task.wait(0.03)
+		end
+		ball:Destroy()
+	end)
+
+	-- dźwięk wybuchu (jeśli dostępny)
+	local template = Sounds and Sounds:FindFirstChild("Explosion")
+	if template then
+		local holder = Instance.new("Part")
+		holder.Anchored = true
+		holder.CanCollide = false
+		holder.CanQuery = false
+		holder.CanTouch = false
+		holder.Transparency = 1
+		holder.Size = Vector3.new(1, 1, 1)
+		holder.CFrame = CFrame.new(atPos)
+		holder.Parent = workspace
+		local s = template:Clone()
+		s.Volume = 1
+		s.RollOffMode = Enum.RollOffMode.InverseTapered
+		s.RollOffMinDistance = 15
+		s.RollOffMaxDistance = 140
+		s.Parent = holder
+		s:Play()
+		s.Ended:Once(function() holder:Destroy() end)
+		task.delay(5, function() holder:Destroy() end)
+	end
+
+	-- obrażenia graczom w promieniu (z falloffem)
+	for _, plr in ipairs(Players:GetPlayers()) do
+		local char = plr.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		if hrp then
+			local dist = (hrp.Position - atPos).Magnitude
+			if dist <= 14 then
+				local hum = char:FindFirstChildOfClass("Humanoid")
+				if hum and hum.Health > 0 then
+					hum:TakeDamage(math.max(15, 60 * (1 - dist / 14)))
+				end
+			end
+		end
+	end
+end
+
+-- // Ragdoll: wyłącz stawy animacyjne (Root zostaje — trzyma tors przy HRP), włącz BallSocketConstraint
+local function ragdoll(z)
+	for _, d in ipairs(z:GetDescendants()) do
+		if d:IsA("AnimationConstraint") then
+			d.Enabled = (d.Name == "Root")
+		elseif d:IsA("BallSocketConstraint") then
+			d.Enabled = true
+		end
+	end
+end
+
+-- // Animacja zamachu: serwer sygnalizuje atrybutem ZombieAttackStart,
+-- a klient (ZombieAttackClient) nadpisuje Transform stawów ramion w PreSimulation.
+-- (Rig zombie ma stawy AnimationConstraint — Animator kasuje Transform pisany z serwera,
+-- więc animacja MUSI być prowadzona na kliencie, tak jak w WeaponPoseClient.)
+
+-- // Kałuża krwi pod zwłokami: płaski rosnący krąg, znika po ~20s
+local function bloodPool(pos)
+	local ray = workspace:Raycast(pos, Vector3.new(0, -12, 0))
+	local groundY = (ray and ray.Position.Y) or (pos.Y - 2.5)
+	local baseCF = CFrame.new(pos.X, groundY + 0.04, pos.Z) * CFrame.Angles(0, 0, math.rad(90))
+	local pool = Instance.new("Part")
+	pool.Shape = Enum.PartType.Cylinder
+	pool.Material = Enum.Material.SmoothPlastic
+	pool.Color = Color3.fromRGB(110, 10, 10)
+	pool.Anchored = true
+	pool.CanCollide = false
+	pool.CanQuery = false
+	pool.CanTouch = false
+	pool.CastShadow = false
+	pool.Size = Vector3.new(0.05, 0.5, 0.5)
+	pool.CFrame = baseCF
+	pool.Parent = workspace
+	task.spawn(function()
+		for i = 1, 12 do
+			pool.Size = Vector3.new(0.05, 0.5 + i * 0.3, 0.5 + i * 0.3)
+			pool.CFrame = baseCF
+			task.wait(0.12)
+		end
+		task.wait(14)
+		for i = 1, 10 do
+			pool.Transparency = i / 10
+			task.wait(0.2)
+		end
+		pool:Destroy()
+	end)
+end
+
+local function spawnZombie(variantName)
+	local def = VARIANTS[variantName] or VARIANTS.Normal
+	local z = ZOMBIE_TPL:Clone()
+	local hum = z:FindFirstChildOfClass("Humanoid")
+	if not hum then return end
+
+	local origin = currentSpawnOrigin()
+	local offset = SPAWN_OFFSETS[math.random(#SPAWN_OFFSETS)]
+	-- +3 study Y: rig startuje nad ziemią i nie klipuje w podłodze
+	z:PivotTo(CFrame.new(origin + offset + Vector3.new(0, 3, 0)))
+
+	local maxHp = math.floor(zombieHealthForWave(wave) * def.hpMul)
+	hum.MaxHealth = maxHp
+	hum.Health = maxHp
+	hum.WalkSpeed = math.min(zombieSpeedForWave(wave) * def.speedMul, 30)
+
+	if def.scale ~= 1 then
+		z:ScaleTo(def.scale)
+	end
+
+	-- wygląd wariantu (całe ciało R15)
+	if def.color then
+		for _, name in ipairs(R15_BODY_PARTS) do
+			local p = z:FindFirstChild(name)
+			if p then
+				p.Color = def.color
+			end
+		end
+		local head = z:FindFirstChild("Head")
+		if head then
+			head.Color = def.color:Lerp(Color3.fromRGB(138, 156, 110), 0.4)
+		end
+	end
+	if def.explodes then
+		-- świecący tors jako ostrzeżenie dla graczy
+		local torso = z:FindFirstChild("UpperTorso")
+		if torso then
+			torso.Material = Enum.Material.Neon
+			torso.Color = Color3.fromRGB(255, 120, 30)
+		end
+	end
+
+	-- atrybuty dla CombatService (identyfikacja + nagrody)
+	z:SetAttribute("IsZombie", true)
+	z:SetAttribute("Variant", variantName)
+	z:SetAttribute("Health", maxHp)
+	z:SetAttribute("MaxHealth", maxHp)
+	z:SetAttribute("Wave", wave)
+
+	z.Parent = workspace
+	zombiesAlive += 1
+
+	local exploded = false
+	local function tryExplode(pos)
+		if exploded then return end
+		exploded = true
+		explodeZombie(pos)
+	end
+
+	local died = false
+	hum.HealthChanged:Connect(function(hp)
+		z:SetAttribute("Health", hp)
+		if hp <= 0 and not died then
+			died = true
+			zombiesAlive -= 1
+			if def.explodes then
+				tryExplode(z:GetPivot().Position)
+			end
+			-- ragdoll + krwawienie + kałuża krwi; zwłoki LEŻĄ 12s (bez rozpadu),
+			-- potem powoli zapadają się w grunt i znikają (naturalne despawn)
+			ragdoll(z)
+			BleedEffects.deathBleed(z)
+			bloodPool(z:GetPivot().Position)
+			task.delay(12, function()
+				if not z.Parent then return end
+				task.spawn(function()
+					for _ = 1, 12 do
+						if not z.Parent then return end
+						z:PivotTo(z:GetPivot() * CFrame.new(0, -0.35, 0))
+						task.wait(0.15)
+					end
+					if z.Parent then z:Destroy() end
+				end)
+			end)
+		end
+	end)
+
+	-- AI: pościg gdy gracz w zasięgu AGGRO_RANGE; poza nim — błądzenie po okolicy
+	task.spawn(function()
+		local lastPos = z:GetPivot().Position
+		local stuckTime = 0
+		local wanderTarget = nil
+		local attackReady = true
+		while z.Parent and hum.Health > 0 do
+			local nearest, nearestDist
+			for _, plr in ipairs(Players:GetPlayers()) do
+				local char = plr.Character
+				local hrpChar = char and char:FindFirstChild("HumanoidRootPart")
+				if hrpChar then
+					local d = (hrpChar.Position - z:GetPivot().Position).Magnitude
+				if not nearestDist or d < nearestDist then
+					nearest, nearestDist = hrpChar, d
+				end
+				end
+			end
+			if nearest and nearestDist <= AGGRO_RANGE then
+				wanderTarget = nil
+				if nearestDist <= ATTACK_RANGE then
+					if def.explodes then
+						-- detonacja przy graczu
+						tryExplode(z:GetPivot().Position)
+						hum.Health = 0
+						break
+					end
+					-- zombie NIE wchodzi w gracza: stop w bezpiecznym dystansie + obrót twarzą do gracza
+					hum:MoveTo(z:GetPivot().Position)
+					local zhrpAtk = z:FindFirstChild("HumanoidRootPart")
+					if zhrpAtk then
+						local face = CFrame.lookAt(zhrpAtk.Position, nearest.Position)
+						zhrpAtk.CFrame = CFrame.new(zhrpAtk.Position) * (face - face.Position)
+					end
+					-- atak w zwarciu: windup (ręce w górę) -> zamach -> obrażenia -> cooldown
+					if attackReady then
+						attackReady = false
+						z:SetAttribute("ZombieAttackStart", os.clock())
+						playZombieSound("ZombieAttack", nearest)
+						task.delay(ATTACK_WINDUP, function()
+							if not z.Parent or hum.Health <= 0 then return end
+							local victim = nearest.Parent and nearest.Parent:FindFirstChildOfClass("Humanoid")
+							if victim and victim.Health > 0
+								and (nearest.Position - z:GetPivot().Position).Magnitude <= ATTACK_RANGE + 2 then
+								victim:TakeDamage(def.damage)
+							end
+						end)
+						task.wait(ATTACK_COOLDOWN)
+						attackReady = true
+					end
+				elseif nearestDist > ATTACK_RANGE + 1.5 then
+					-- pościg z dystansem: cel 3 stydy przed graczem (zombie nie wchodzi w gracza)
+					local zpos = z:GetPivot().Position
+					local chaseDir = (nearest.Position - zpos).Unit
+					hum:MoveTo(nearest.Position - chaseDir * 3)
+					-- detekcja utknięcia: przez ~2s prawie brak ruchu -> policz ścieżkę
+					local nowPos = z:GetPivot().Position
+					if (nowPos - lastPos).Magnitude < 0.5 then
+						stuckTime += 0.5
+					else
+					stuckTime = 0
+					end
+					lastPos = nowPos
+					if stuckTime >= 2 then
+						stuckTime = 0
+					pcall(function()
+						local p = PathfindingService:CreatePath({
+							AgentRadius = 2,
+							AgentHeight = 5,
+								AgentCanJump = true,
+							})
+						p:ComputeAsync(z:GetPivot().Position, nearest.Position)
+						if p.Status == Enum.PathStatus.Success then
+							for _, wp in ipairs(p:GetWaypoints()) do
+								if not z.Parent or hum.Health <= 0 then break end
+								if wp.Action == Enum.PathWaypointAction.Jump then
+										hum.Jump = true
+								end
+								hum:MoveTo(wp.Position)
+								task.wait(0.25)
+							end
+						end
+						end)
+					end
+				end
+			else
+				-- brak gracza w zasięgu: błądzenie — losowy punkt w promieniu ~30 studów
+				local nowPos = z:GetPivot().Position
+				if not wanderTarget or (nowPos - wanderTarget).Magnitude < 3 then
+					if math.random() < 0.35 then
+						-- chwila bezczynności (stanie i rozglądanie)
+						wanderTarget = nil
+					task.wait(math.random(1, 3))
+				else
+					wanderTarget = nowPos + Vector3.new(math.random(-30, 30), 0, math.random(-30, 30))
+						hum:MoveTo(wanderTarget)
+				end
+				end
+			end
+			task.wait(0.5)
+		end
+	end)
+
+	-- warczenie w tle (losowe odstępy)
+	local zhrp = z:FindFirstChild("HumanoidRootPart")
+	if zhrp then
+		task.spawn(function()
+			while z.Parent and hum.Health > 0 do
+				task.wait(math.random(3, 8))
+				if z.Parent and hum.Health > 0 and zhrp.Parent then
+				playZombieSound(math.random() > 0.5 and "ZombieGrowl1" or "ZombieGrowl2", zhrp)
+				end
+			end
+		end)
+	end
+end
+
+local function startWave()
+	wave += 1
+	zombiesToSpawn = math.min(4 + wave * 2, 24)
+	Remotes.ZombieWave:FireAllClients(wave, zombiesToSpawn)
+	print("[ZombieService] Fala " .. wave .. " — " .. zombiesToSpawn .. " zombie (warianty: Runner od 2, Explosive od 3, Tank od 4)")
+end
+
+-- pętla fal
+local function waveLoop()
+	while true do
+		task.wait(1)
+		if active and Players:GetPlayers()[1] then
+			-- dodawaj zombie stopniowo (z losowym wariantem)
+			if zombiesToSpawn > 0 and spawnTimer <= 0 then
+				spawnZombie(pickVariant(wave))
+				zombiesToSpawn -= 1
+				spawnTimer = math.max(0.4, 2 - wave * 0.1)
+			else
+				spawnTimer -= 1
+			end
+			-- nowa fala gdy wszystkie martwe
+			if zombiesToSpawn <= 0 and zombiesAlive <= 0 then
+				task.wait(5)
+				startWave()
+			end
+		end
+	end
+end
+
+task.spawn(waveLoop)
+
+-- // Sterowanie stanem (z DeployService przez atrybut)
+local function setActive(value)
+	active = value
+	if value then
+		wave = 0
+		startWave()
+	else
+		for _, z in ipairs(workspace:GetChildren()) do
+			if z:GetAttribute("IsZombie") then
+				z:Destroy()
+			end
+		end
+		zombiesAlive = 0
+		zombiesToSpawn = 0
+	end
+end
+
+_G.ZombieService = { setActive = setActive, isActive = function() return active end }
+
+print("[ZombieService] Aktywny (R15 + ragdoll + krwawienie + wandering AI; warianty: Runner / Tank / Explosive)")
