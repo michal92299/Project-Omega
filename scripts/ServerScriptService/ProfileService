@@ -1,0 +1,405 @@
+local Players = game:GetService("Players")
+local DataStoreService = game:GetService("DataStoreService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local GameConfig = require(Shared.GameConfig)
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+
+local ProfileStore = DataStoreService:GetDataStore("PlayerProfiles_v1")
+
+local profiles: {[number]: any} = {}
+
+local function defaultProfile(): any
+	return {
+		Level = 1,
+		XP = 0,
+		Credits = 1000, -- startowe kredyty
+		Skins = {}, -- lista id posiadanych skórek
+		EquippedSkins = {}, -- [weaponId] = skinId
+		Loadouts = {
+			Primary = "Vanguard",
+			Secondary = "Sidewinder",
+			Attachments = {}, -- [weaponId] = {[slot] = attId}
+		},
+		Stats = { Kills = 0, Deaths = 0, Wins = 0, Matches = 0, Playtime = 0 },
+		Outfit = "Recruit", -- założony strój wojskowy (własny awatar)
+		Operators = {}, -- lista id zdobytych operatorów (ze skrzynek)
+		EquippedOperator = nil, -- nil = własny awatar ze strojem
+		Settings = {
+			Graphics = "High", -- Low / Medium / High / Ultra
+			Perspective = "First", -- First / Third
+			FOV = 70,
+			VolumeMaster = 0.8,
+			VolumeMusic = 0.5,
+			Sensitivity = 1, -- 0.1 - 2.0
+			CrosshairScale = 1, -- 0.5 - 2.0
+			SetupDone = false, -- wymuszona konfiguracja początkowa
+		},
+	}
+end
+
+local function deepCopy(t: any): any
+	if type(t) ~= "table" then return t end
+	local out = {}
+	for k, v in pairs(t) do out[k] = deepCopy(v) end
+	return out
+end
+
+-- UWAGA: applySettingsAttributes musi być zdefiniowana PRZED loadProfile,
+-- inaczej lokalne odwołanie w loadProfile jest nilem (błąd przy każdym wejściu gracza)
+local function applySettingsAttributes(player: Player)
+	local profile = profiles[player.UserId]
+	if not profile then return end
+	local s = profile.Settings
+	player:SetAttribute("GameFOV", s.FOV or 70)
+	player:SetAttribute("GamePerspective", s.Perspective or "First")
+	player:SetAttribute("MouseSensitivity", s.Sensitivity or 1)
+	player:SetAttribute("CrosshairScale", s.CrosshairScale or 1)
+	player:SetAttribute("GraphicsQuality", s.Graphics or "High")
+	player:SetAttribute("LobbyPreview", s.LobbyPreview ~= "Off")
+end
+
+local function loadProfile(player: Player)
+	local key = "p_" .. player.UserId
+	local data
+	local ok, err = pcall(function()
+		data = ProfileStore:GetAsync(key)
+	end)
+	if not ok then
+		warn("Profile load failed for " .. player.Name .. ": " .. tostring(err))
+	end
+	local profile = defaultProfile()
+	if data then
+		for k, v in pairs(data) do profile[k] = v end
+	end
+	-- migracja brakujących pól
+	for k, v in pairs(defaultProfile()) do
+		if profile[k] == nil then profile[k] = deepCopy(v) end
+	end
+	profiles[player.UserId] = profile
+	applySettingsAttributes(player)
+	return profile
+end
+
+local function saveProfile(player: Player)
+	local profile = profiles[player.UserId]
+	if not profile then return end
+	local ok, err = pcall(function()
+		ProfileStore:SetAsync("p_" .. player.UserId, profile)
+	end)
+	if not ok then
+		warn("Profile save failed for " .. player.Name .. ": " .. tostring(err))
+	end
+end
+
+-- // Propagacja ustawień do atrybutów gracza (klienty czytają atrybuty live)
+-- // Serwerowa logika XP/levelu
+local function addXP(player: Player, amount: number)
+	local profile = profiles[player.UserId]
+	if not profile then return end
+	profile.XP += amount
+	local leveled = false
+	while profile.Level < GameConfig.MaxLevel and profile.XP >= GameConfig.XpForLevel(profile.Level) do
+		profile.XP -= GameConfig.XpForLevel(profile.Level)
+		profile.Level += 1
+		profile.Credits += GameConfig.LevelUpCredits
+		leveled = true
+	end
+	return leveled
+end
+
+-- // RemoteFunction: GetProfile
+Remotes.GetProfile.OnServerInvoke = function(player: Player)
+	if not profiles[player.UserId] then
+		loadProfile(player)
+	end
+	return profiles[player.UserId]
+end
+
+-- // RemoteFunction: SaveLoadout (wyposażenie + modyfikacje — walidacja odblokowań)
+Remotes.SaveLoadout.OnServerInvoke = function(player: Player, loadout: any)
+	local profile = profiles[player.UserId]
+	if not profile then return false, "Profil niegotowy" end
+	if type(loadout) ~= "table" then return false, "Złe dane" end
+
+	-- walidacja broni
+	local function checkWeapon(id: string): boolean
+		local w = GameConfig.GetWeapon(id)
+		return w ~= nil and profile.Level >= w.UnlockLevel
+	end
+
+	if loadout.Primary ~= nil then
+		if not checkWeapon(loadout.Primary) then return false, "Broń zablokowana" end
+		profile.Loadouts.Primary = loadout.Primary
+	end
+	if loadout.Secondary ~= nil then
+		if not checkWeapon(loadout.Secondary) then return false, "Broń zablokowana" end
+		profile.Loadouts.Secondary = loadout.Secondary
+	end
+
+	-- walidacja modyfikacji
+	if type(loadout.Attachments) == "table" then
+		for weaponId, slots in pairs(loadout.Attachments) do
+			if type(slots) == "table" then
+				for slot, attId in pairs(slots) do
+					local att = GameConfig.GetAttachment(slot, attId)
+					if not att then return false, "Nieznana modyfikacja" end
+					if profile.Level < att.UnlockLevel then return false, "Modyfikacja zablokowana" end
+				end
+			end
+			profile.Loadouts.Attachments[weaponId] = slots
+		end
+	end
+
+	Remotes.ProfileUpdated:FireClient(player, profile)
+	return true, profile
+end
+
+-- // RemoteFunction: EquipSkin
+Remotes.EquipSkin.OnServerInvoke = function(player: Player, weaponId: string, skinId: string?)
+	local profile = profiles[player.UserId]
+	if not profile then return false, "Profil niegotowy" end
+	if skinId ~= nil then
+		local skin = GameConfig.GetSkin(skinId)
+		if not skin or skin.WeaponId ~= weaponId then return false, "Zła skórka" end
+		local owned = false
+		for _, id in ipairs(profile.Skins) do
+			if id == skinId then owned = true break end
+		end
+		if not owned then return false, "Nie posiadasz tej skórki" end
+		profile.EquippedSkins[weaponId] = skinId
+	else
+		profile.EquippedSkins[weaponId] = nil
+	end
+	Remotes.ProfileUpdated:FireClient(player, profile)
+	return true, profile
+end
+
+-- // RemoteFunction: BuyItem (sklep)
+Remotes.BuyItem.OnServerInvoke = function(player: Player, itemId: string)
+	local profile = profiles[player.UserId]
+	if not profile then return false, "Profil niegotowy" end
+	local item = GameConfig.GetShopItem(itemId)
+	if not item then return false, "Nieznany przedmiot" end
+	if profile.Credits < item.Price then return false, "Za mało kredytów" end
+
+	-- przyznaj zawartość
+	if item.Type == "Skin" or (item.Type == "Bundle" and item.SkinId) then
+		local skinId = item.SkinId
+		local owned = false
+		for _, id in ipairs(profile.Skins) do
+			if id == skinId then owned = true break end
+		end
+		if not owned then table.insert(profile.Skins, skinId) end
+	end
+	if item.Credits then
+		profile.Credits += item.Credits
+	end
+	profile.Credits -= item.Price
+	Remotes.ProfileUpdated:FireClient(player, profile)
+	return true, profile
+end
+
+-- // RemoteFunction: OpenCase (skrzynki)
+Remotes.OpenCase.OnServerInvoke = function(player: Player, caseId: string)
+	local profile = profiles[player.UserId]
+	if not profile then return false, "Profil niegotowy" end
+	local case = GameConfig.GetCase(caseId)
+	if not case then return false, "Nieznana skrzynka" end
+	if profile.Credits < case.Price then return false, "Za mało kredytów" end
+	profile.Credits -= case.Price
+
+	-- losowanie rzadkości
+	local total = 0
+	for _, w in pairs(case.Weights) do total += w end
+	local roll = math.random() * total
+	local rarity = nil
+	local acc = 0
+	for rId, w in pairs(case.Weights) do
+		acc += w
+		if roll <= acc then rarity = rId break end
+	end
+	if not rarity then rarity = "Common" end
+
+	-- losowanie nagrody z tej rzadkości: skórki ORAZ operatorzy
+	-- (pomiń już posiadane jeśli się da)
+	local pool = {}
+	local fallback = {}
+	local function addCandidate(kind: string, def: any, ownedList: any, idKey: string)
+		table.insert(fallback, {Kind = kind, Def = def})
+		local owned = false
+		for _, id in ipairs(ownedList) do
+			if id == def[idKey] then owned = true break end
+		end
+		if not owned then table.insert(pool, {Kind = kind, Def = def}) end
+	end
+	for _, s in ipairs(GameConfig.Skins) do
+		if s.Rarity == rarity then addCandidate("Skin", s, profile.Skins, "Id") end
+	end
+	for _, o in ipairs(GameConfig.Operators) do
+		if o.Rarity == rarity then addCandidate("Operator", o, profile.Operators, "Id") end
+	end
+	if #pool == 0 then pool = fallback end
+	local won = pool[math.random(#pool)]
+
+	-- przyznanie nagrody (operatorzy lądują w osobnej liście)
+	local already = false
+	if won.Kind == "Skin" then
+		for _, id in ipairs(profile.Skins) do
+			if id == won.Def.Id then already = true break end
+		end
+		if not already then
+			table.insert(profile.Skins, won.Def.Id)
+		else
+			profile.Credits += math.floor(case.Price * 0.25)
+		end
+	else
+		for _, id in ipairs(profile.Operators) do
+			if id == won.Def.Id then already = true break end
+		end
+		if not already then
+			table.insert(profile.Operators, won.Def.Id)
+		else
+			profile.Credits += math.floor(case.Price * 0.25)
+		end
+	end
+
+	Remotes.ProfileUpdated:FireClient(player, profile)
+	return true, {SkinId = won.Kind == "Skin" and won.Def.Id or nil,
+		OperatorId = won.Kind == "Operator" and won.Def.Id or nil,
+		Name = won.Def.Name, Rarity = won.Def.Rarity, Duplicate = already}
+end
+
+-- // RemoteFunction: SetOutfit (zmiana stroju własnego awatara)
+if not Remotes:FindFirstChild("SetOutfit") then
+	local r = Instance.new("RemoteFunction")
+	r.Name = "SetOutfit"
+	r.Parent = Remotes
+end
+Remotes.SetOutfit.OnServerInvoke = function(player: Player, outfitId: string)
+	local profile = profiles[player.UserId]
+	if not profile then return false, "Profil niegotowy" end
+	local outfit = GameConfig.GetOutfit(outfitId)
+	if not outfit then return false, "Nieznany strój" end
+	if profile.Level < (outfit.UnlockLevel or 1) then
+		return false, "Wymagany poziom " .. tostring(outfit.UnlockLevel or 1)
+	end
+	-- operator założony = brak personalizacji (operatorów nie wolno modyfikować)
+	if profile.EquippedOperator ~= nil then
+		return false, "Najpierw zdejmij operatora"
+	end
+	profile.Outfit = outfitId
+	if _G.OutfitService and _G.OutfitService.Apply then
+		_G.OutfitService.Apply(player)
+	end
+	Remotes.ProfileUpdated:FireClient(player, profile)
+	return true, profile
+end
+
+-- // RemoteFunction: SetOperator (zakładanie/zdejmowanie operatora)
+if not Remotes:FindFirstChild("SetOperator") then
+	local r = Instance.new("RemoteFunction")
+	r.Name = "SetOperator"
+	r.Parent = Remotes
+end
+Remotes.SetOperator.OnServerInvoke = function(player: Player, operatorId: string?)
+	local profile = profiles[player.UserId]
+	if not profile then return false, "Profil niegotowy" end
+	if operatorId == nil or operatorId == "" then
+		profile.EquippedOperator = nil
+		if _G.OutfitService and _G.OutfitService.Apply then
+			_G.OutfitService.Apply(player)
+		end
+		Remotes.ProfileUpdated:FireClient(player, profile)
+		return true, profile
+	end
+	local op = GameConfig.GetOperator(operatorId)
+	if not op then return false, "Nieznany operator" end
+	local owned = false
+	for _, id in ipairs(profile.Operators) do
+		if id == operatorId then owned = true break end
+	end
+	if not owned then return false, "Nie posiadasz tego operatora" end
+	profile.EquippedOperator = operatorId
+	if _G.OutfitService and _G.OutfitService.Apply then
+		_G.OutfitService.Apply(player)
+	end
+	Remotes.ProfileUpdated:FireClient(player, profile)
+	return true, profile
+end
+
+-- // RemoteFunction: UpdateSettings (ustawienia grafiki/perspektywy/dźwięku)
+if not Remotes:FindFirstChild("UpdateSettings") then
+	local r = Instance.new("RemoteFunction")
+	r.Name = "UpdateSettings"
+	r.Parent = Remotes
+end
+Remotes.UpdateSettings.OnServerInvoke = function(player: Player, settings: any)
+	local profile = profiles[player.UserId]
+	if not profile then return false, "Profil niegotowy" end
+	if type(settings) ~= "table" then return false, "Złe dane" end
+
+	local s = profile.Settings
+	if settings.Graphics ~= nil then
+		if settings.Graphics == "Low" or settings.Graphics == "Medium"
+			or settings.Graphics == "High" or settings.Graphics == "Ultra" then
+			s.Graphics = settings.Graphics
+		end
+	end
+	if settings.Perspective ~= nil then
+		if settings.Perspective == "First" or settings.Perspective == "Third" then
+			s.Perspective = settings.Perspective
+		end
+	end
+	if type(settings.FOV) == "number" then
+		s.FOV = math.clamp(math.floor(settings.FOV + 0.5), 60, 100)
+	end
+	if type(settings.VolumeMaster) == "number" then
+		s.VolumeMaster = math.clamp(settings.VolumeMaster, 0, 1)
+	end
+	if type(settings.VolumeMusic) == "number" then
+		s.VolumeMusic = math.clamp(settings.VolumeMusic, 0, 1)
+	end
+	if type(settings.Sensitivity) == "number" then
+		s.Sensitivity = math.clamp(settings.Sensitivity, 0.1, 2)
+	end
+	if type(settings.CrosshairScale) == "number" then
+		s.CrosshairScale = math.clamp(settings.CrosshairScale, 0.5, 2)
+	end
+	if settings.SetupDone == true then
+		s.SetupDone = true
+	end
+	applySettingsAttributes(player)
+	Remotes.ProfileUpdated:FireClient(player, profile)
+	return true, profile
+end
+
+-- // Cykl życia gracza
+Players.PlayerAdded:Connect(function(player)
+		loadProfile(player)
+	end)
+
+for _, player in ipairs(Players:GetPlayers()) do
+	loadProfile(player)
+end
+
+Players.PlayerRemoving:Connect(function(player)
+	saveProfile(player)
+	profiles[player.UserId] = nil
+end)
+
+-- auto-zapis co 2 min
+local function startAutoSave()
+	while true do
+		task.wait(120)
+		for _, player in ipairs(Players:GetPlayers()) do
+			saveProfile(player)
+		end
+	end
+end
+
+task.spawn(startAutoSave)
+
+-- addXP dostępne dla innych skryptów serwerowych przez BindableEvent/module API
+_G.ProfileService = { addXP = addXP, GetProfile = function(player) return profiles[player.UserId] end }
