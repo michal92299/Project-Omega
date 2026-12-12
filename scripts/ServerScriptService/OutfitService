@@ -1,0 +1,168 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local GameConfig = require(Shared.GameConfig)
+
+local function makePart(name, size, color, material)
+	local p = Instance.new("Part")
+	p.Name = name
+	p.Shape = Enum.PartType.Block
+	p.Size = size
+	p.Color = color
+	p.Material = material or Enum.Material.Fabric
+	p.Anchored = false
+	p.CanCollide = false
+	p.CanQuery = false
+	p.CanTouch = false
+	p.Massless = true
+	p.CastShadow = true
+	p.TopSurface = Enum.SurfaceType.Smooth
+	p.BottomSurface = Enum.SurfaceType.Smooth
+	return p
+end
+
+local function attach(char, part, toPart, offset)
+	part.CFrame = toPart.CFrame * offset
+	local weld = Instance.new("WeldConstraint")
+	weld.Name = "GearWeld"
+	weld.Part0 = toPart
+	weld.Part1 = part
+	weld.Parent = part
+	part.Parent = char
+end
+
+-- buduje opórządzenie wg definicji stroju/operatora
+local function applyGear(char, def)
+	-- sprzątanie po poprzednim (zmiana stroju bez respowania)
+	local old = char:FindFirstChild("MilitaryGear")
+	if old then old:Destroy() end
+
+	local head = char:FindFirstChild("Head")
+	local torso = char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")
+	if not head or not torso then return end
+
+	local colors = def.Colors or {}
+	local gear = def.Gear or {}
+	local cHelmet = colors.Helmet or Color3.fromRGB(70, 74, 60)
+	local cVest = colors.Vest or Color3.fromRGB(78, 82, 66)
+	local cCloth = colors.Cloth or Color3.fromRGB(88, 92, 72)
+
+	local folder = Instance.new("Folder")
+	folder.Name = "MilitaryGear"
+	folder.Parent = char
+	local function add(part)
+		part.Parent = folder
+	end
+
+	local function attachIn(part, toPart, offset)
+		part.CFrame = toPart.CFrame * offset
+		local weld = Instance.new("WeldConstraint")
+		weld.Name = "GearWeld"
+		weld.Part0 = toPart
+		weld.Part1 = part
+		weld.Parent = part
+		add(part)
+	end
+
+	-- kask (bojowy hełm)
+	local helmet = makePart("Helmet", Vector3.new(1.45, 1.05, 1.45), cHelmet, Enum.Material.SmoothPlastic)
+	helmet.Shape = Enum.PartType.Ball
+	helmet.Transparency = 0.05
+	attachIn(helmet, head, CFrame.new(0, 0.28, 0))
+
+	-- noktowizor (tylko niektórzy operatorzy)
+	if gear.NightVision then
+		local nv = makePart("NightVision", Vector3.new(0.42, 0.3, 0.38), Color3.fromRGB(25, 25, 28), Enum.Material.Metal)
+		attachIn(nv, helmet, CFrame.new(0, -0.12, -0.72))
+		-- obiektyw
+		local lens = makePart("NVLens", Vector3.new(0.3, 0.16, 0.1), Color3.fromRGB(60, 200, 90), Enum.Material.Neon)
+		attachIn(lens, nv, CFrame.new(0, 0, -0.22))
+	end
+
+	-- kamizelka kuloodporna (ciężka dla wybranych operatorów)
+	local vestSize = gear.HeavyVest and Vector3.new(2.2, 1.75, 1.3) or Vector3.new(2.1, 1.55, 1.15)
+	local vest = makePart("Vest", vestSize, cVest)
+	attachIn(vest, torso, CFrame.new(0, 0.05, 0))
+
+	-- sakwy na magazynki (przód kamizelki — postać patrzy w -Z)
+	for i, x in ipairs({ -0.45, 0, 0.45 }) do
+		local pouch = makePart("Pouch" .. i, Vector3.new(0.4, 0.38, 0.2), cCloth)
+		attachIn(pouch, torso, CFrame.new(x, -0.35, -0.68))
+	end
+
+	-- plecak (tył, +Z) — domyślnie, chyba że strój wyłącza
+	if gear.Backpack ~= false then
+		local pack = makePart("Backpack", Vector3.new(1.25, 1.3, 0.5), cCloth)
+		attachIn(pack, torso, CFrame.new(0, 0.05, 0.78))
+	end
+
+	-- nakolanniki
+	for _, legName in ipairs({ "LeftLowerLeg", "RightLowerLeg" }) do
+		local leg = char:FindFirstChild(legName)
+		if leg then
+			local pad = makePart("KneePad_" .. legName, Vector3.new(0.55, 0.45, 0.22), cCloth)
+			attachIn(pad, leg, CFrame.new(0, 0.3, -0.26))
+		end
+	end
+
+	-- ochraniacze ramion (operatorzy szturmowi)
+	if gear.ShoulderPads then
+		for _, armName in ipairs({ "LeftUpperArm", "RightUpperArm" }) do
+			local arm = char:FindFirstChild(armName)
+			if arm then
+				local pad = makePart("ShoulderPad_" .. armName, Vector3.new(0.75, 0.5, 0.8), cVest, Enum.Material.SmoothPlastic)
+				attachIn(pad, arm, CFrame.new(0, 0.42, 0))
+			end
+		end
+	end
+end
+
+-- wygląd: operator ma priorytet nad strojem
+local function resolveLook(player)
+	local ps = _G.ProfileService
+	local profile = ps and ps.GetProfile and ps.GetProfile(player)
+	if not profile then return nil end
+	if profile.EquippedOperator ~= nil then
+		local op = GameConfig.GetOperator(profile.EquippedOperator)
+		if op then return op end
+	end
+	return GameConfig.GetOutfit(profile.Outfit or "Recruit") or GameConfig.GetOutfit("Recruit")
+end
+
+local function applyForPlayer(player)
+	local char = player.Character
+	if not char then return end
+	local def = resolveLook(player)
+	if def then
+		applyGear(char, def)
+	end
+end
+
+-- pełne opórządzenie po odrodzeniu postaci (R15 ładuje się od razu)
+local function onCharacter(player, char)
+	task.wait(0.5) -- daj chwilę na dokończenie ładowania rigu
+	if char.Parent then
+		local def = resolveLook(player)
+		if def then applyGear(char, def) end
+	end
+end
+
+Players.PlayerAdded:Connect(function(player)
+	player.CharacterAdded:Connect(function(char)
+		onCharacter(player, char)
+	end)
+end)
+for _, player in ipairs(Players:GetPlayers()) do
+	if player.Character then
+		onCharacter(player, player.Character)
+	end
+	player.CharacterAdded:Connect(function(char)
+		onCharacter(player, char)
+	end)
+end
+
+-- publiczne API (ProfileService wywołuje po zmianie stroju/operatora)
+_G.OutfitService = { Apply = applyForPlayer }
+
+print("[OutfitService] Aktywny (opórządzenie: kask, kamizelka, sakwy, plecak, nakolanniki)")
