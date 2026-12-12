@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Project Omega – strzelanka na Robloxie</title>
+<meta name="description" content="Project Omega: tryby drużynowe, Battle Royale i fale zombie na Robloxie.">
+<link href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@800;900&family=IBM+Plex+Sans:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#1d2630;--panel:#28343f;--ink:#e9eef0;--mute:#9fb0ba;--alpha:#ff8c00;--bravo:#3c78ff}
+*{box-sizing:border-box;margin:0}
+html{scroll-behavior:smooth}
+body{background:var(--bg);color:var(--ink);font:17px/1.6 "IBM Plex Sans",system-ui,sans-serif}
+h1,h2,h3{font-family:"Big Shoulders Display",Impact,sans-serif;line-height:.95}
+.w{max-width:1040px;margin:auto;padding:0 20px}
+a{color:inherit}
+:focus-visible{outline:3px solid var(--ink);outline-offset:3px}
+nav{display:flex;flex-wrap:wrap;gap:20px;padding-top:18px;padding-bottom:18px}
+nav b{margin-right:auto}
+header{background:linear-gradient(105deg,var(--alpha) 0 9px,transparent 9px),linear-gradient(285deg,var(--bravo) 0 9px,transparent 9px)}
+.hero{padding-top:9vh;padding-bottom:9vh}
+h1{font-size:clamp(4.5rem,17vw,12rem);font-weight:900}
+.hero p{max-width:34em;margin:20px 0 28px}
+.play{display:inline-block;background:var(--alpha);color:#14191f;font-weight:600;padding:14px 30px;text-decoration:none}
+section{padding-top:56px;padding-bottom:24px}
+h2{font-size:clamp(2.2rem,6vw,3.4rem);margin-bottom:20px}
+.modes{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr);gap:20px}
+.list{display:grid;gap:4px}
+.list button{font:inherit;text-align:left;color:var(--ink);background:none;border:0;border-left:4px solid var(--panel);padding:8px 14px;cursor:pointer}
+.list button[aria-pressed=true]{border-color:var(--alpha);background:var(--panel)}
+.info{background:var(--panel);padding:28px}
+.info h3{font-size:2.6rem;margin-bottom:12px}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:24px}
+.cols h3{font-size:1.9rem;margin-bottom:6px}
+.big{font-size:4rem;color:var(--alpha)}
+.arms{list-style:none;padding:0;display:flex;flex-wrap:wrap;gap:4px 28px;font:800 2rem/1.3 "Big Shoulders Display",Impact,sans-serif}
+.mute,footer{color:var(--mute)}
+footer{padding-top:48px;padding-bottom:32px}
+@media(max-width:640px){.modes{grid-template-columns:1fr}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<header>
+<nav class="w"><b>Project Omega</b><a href="#tryby">Tryby</a><a href="#serie">Serie</a><a href="#zombie">Zombie</a><a href="#arsenal">Arsenał</a></nav>
+<div class="w hero">
+<h1>Project<br>Omega</h1>
+<p>Wojskowa strzelanka na Robloxie. Walcz drużynowo, skacz z samolotu w Battle Royale albo przetrwaj kolejne fale zombie.</p>
+<a class="play" href="https://www.roblox.com/pl/games/108293879526645/Project-Omega" target="_blank" rel="noopener">Zagraj na Robloxie</a>
+</div>
+</header>
+<main class="w">
+<section id="tryby">
+<h2>Wybierz tryb</h2>
+<div class="modes">
+<div class="list" id="list"></div>
+<div class="info" aria-live="polite"><h3 id="mt"></h3><p id="md"></p></div>
+</div>
+</section>
+<section id="serie">
+<h2>Nagrody za serię</h2>
+<p class="mute">Eliminuj bez śmierci i odpal nagrodę klawiszem G.</p>
+<div class="cols">
+<div><h3 class="big">3</h3><h3>UAV</h3><p>Podświetla wrogów na 15 sekund.</p></div>
+<div><h3 class="big">5</h3><h3>Nalot</h3><p>Uderzenie obszarowe we wskazany cel.</p></div>
+<div><h3 class="big">7</h3><h3>Szturm</h3><p>O połowę szybszy bieg przez 20 sekund.</p></div>
+</div>
+</section>
+<section id="zombie">
+<h2>Poznaj zombie</h2>
+<div class="cols">
+<div><h3>Zwykły</h3><p>Podstawowy przeciwnik od pierwszej fali.</p></div>
+<div><h3>Runner</h3><p>Od fali 2. Szybki, ale kruchy.</p></div>
+<div><h3>Explosive</h3><p>Od fali 3. Wybucha, więc trzymaj dystans.</p></div>
+<div><h3>Tank</h3><p>Od fali 4. Powolny, wytrzymały i bije mocno.</p></div>
+</div>
+</section>
+<section id="arsenal">
+<h2>Arsenał ze strzelnicy</h2>
+<ul class="arms"><li>Vanguard</li><li>Spectre</li><li>Warden</li><li>Bastion</li><li>Longshot</li><li>Raptor</li><li>Havoc</li><li>Judge</li><li>Reaper</li><li>Colossus</li><li>Widow</li><li>Sidewinder</li></ul>
+<p class="mute">Zdobywaj XP i kredyty, awansuj, odblokowuj skórki, stroje i operatorów.</p>
+</section>
+</main>
+<footer class="w">
+<p><a class="play" href="https://www.roblox.com/pl/games/108293879526645/Project-Omega" target="_blank" rel="noopener">Zagraj na Robloxie</a></p>
+<p><br>Project Omega, licencja MIT. Projekt niezwiązany z Roblox Corporation.</p>
+</footer>
+<script>
+const modes=[
+["Team Deathmatch","Dwie drużyny, Alpha i Bravo. Limit: 30 punktów."],
+["Dominacja","Przejmuj i utrzymuj flagi. Wygrywa drużyna, która pierwsza zdobędzie 100 punktów."],
+["Gun Game","Tryb z limitem 5."],
+["Pojedynek","Krótkie starcie z limitem 5."],
+["Search & Destroy","Mecz z limitem 4."],
+["Warzone 50","Duża bitwa z limitem 75."],
+["Battle Royale","Wyskocz z samolotu, zbieraj łupy, korzystaj z aut i helikopterów."],
+["Zombie","Kooperacja do 5 graczy przeciw coraz liczniejszym falom."]];
+const list=document.getElementById("list");
+function pick(i){
+  document.getElementById("mt").textContent=modes[i][0];
+  document.getElementById("md").textContent=modes[i][1];
+  [...list.children].forEach((b,j)=>b.setAttribute("aria-pressed",i===j));
+}
+modes.forEach((m,i)=>{
+  const b=document.createElement("button");
+  b.type="button";b.textContent=m[0];b.onclick=()=>pick(i);
+  list.append(b);
+});
+pick(0);
+</script>
+</body>
+</html>
