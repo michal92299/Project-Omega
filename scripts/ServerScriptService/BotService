@@ -1,0 +1,172 @@
+local Players = game:GetService("Players")
+local ServerStorage = game:GetService("ServerStorage")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local MARINE_TPL = ServerStorage.EnemyTemplates.Marine
+local BleedEffects = require(script.Parent:WaitForChild("BleedEffects"))
+
+local SHOOT_RANGE = 90
+local FIRE_INTERVAL = 0.16
+local BOT_DAMAGE = 16
+local FOLLOW_DIST = 6
+
+local botCounter = 0
+
+-- ragdoll: wyłącz stawy animacyjne (Root zostaje), włącz BallSocketConstraint
+local function ragdoll(bot)
+	for _, d in ipairs(bot:GetDescendants()) do
+		if d:IsA("AnimationConstraint") then
+			d.Enabled = (d.Name == "Root")
+		elseif d:IsA("BallSocketConstraint") then
+			d.Enabled = true
+		end
+	end
+end
+
+local function findZombies()
+	local out = {}
+	for _, m in ipairs(workspace:GetChildren()) do
+		if m:IsA("Model") and m:GetAttribute("IsZombie") then
+			table.insert(out, m)
+		end
+	end
+	return out
+end
+
+local function makeBot(owner)
+	botCounter += 1
+	local bot = MARINE_TPL:Clone()
+	bot.Name = "Bot_" .. owner.Name .. "_" .. botCounter
+
+	-- karabin w prawej dłoni (przez RightGripAttachment — dłoń w pozie trzymania broni)
+	local rightHand = bot:FindFirstChild("RightHand")
+	if rightHand and rightHand:IsA("BasePart") then
+		local grip = rightHand:FindFirstChild("RightGripAttachment")
+		local gun = Instance.new("Part")
+		gun.Name = "Gun"
+		gun.Size = Vector3.new(0.3, 0.9, 2.8)
+		gun.Color = Color3.fromRGB(30, 30, 32)
+		gun.Material = Enum.Material.Metal
+		gun.CanCollide = false
+		gun.CanQuery = false
+		gun.CanTouch = false
+		gun.Massless = true
+		if grip then
+			gun.CFrame = grip.WorldCFrame * CFrame.new(0, 0, -1.1)
+		else
+			gun.CFrame = rightHand.CFrame * CFrame.new(0, -0.2, -1.2)
+		end
+		gun.Parent = bot
+		local weld = Instance.new("WeldConstraint")
+		weld.Part0 = rightHand
+		weld.Part1 = gun
+		weld.Parent = gun
+	end
+
+	local humanoid = bot:FindFirstChildOfClass("Humanoid")
+	if not humanoid then
+		bot:Destroy()
+		return nil
+	end
+	humanoid.MaxHealth = 200
+	humanoid.Health = 200
+	humanoid.WalkSpeed = 18
+	bot:SetAttribute("IsBot", true)
+	bot:SetAttribute("BotOwner", owner.UserId)
+
+	-- pojaw się obok właściciela
+	local char = owner.Character
+	local origin = char and char:GetPivot().Position or Vector3.new(0, 5, 0)
+	bot:PivotTo(CFrame.new(origin + Vector3.new(math.random(-6, 6), 3, math.random(-6, 6))))
+	bot.Parent = workspace
+
+	-- śmierć: ragdoll + krwawienie zamiast zniknięcia
+	humanoid.Died:Connect(function()
+		ragdoll(bot)
+		BleedEffects.deathBleed(bot)
+		task.delay(8, function()
+			if bot.Parent then bot:Destroy() end
+		end)
+	end)
+
+	return bot
+end
+
+local function botAI(bot, humanoid, owner)
+	local nextShot = 0
+	task.spawn(function()
+		while bot.Parent and humanoid.Health > 0 do
+			task.wait(0.2)
+			-- koniec, gdy właściciel wychodzi z trybu Zombies / z gry
+			if not owner.Parent or owner:GetAttribute("DeployedMode") ~= "Zombies" then
+				bot:Destroy()
+				return
+			end
+			local char = owner.Character
+			local hrp = char and char:FindFirstChild("HumanoidRootPart")
+			local botHrp = bot:FindFirstChild("HumanoidRootPart")
+			if not hrp or not botHrp then continue end
+
+			-- najbliższy żywy zombie
+			local nearest, nearestDist = nil, math.huge
+			for _, m in ipairs(findZombies()) do
+			local zh = m:FindFirstChildOfClass("Humanoid")
+				local zhrp = m:FindFirstChild("HumanoidRootPart")
+				if zh and zh.Health > 0 and zhrp then
+					local d = (zhrp.Position - botHrp.Position).Magnitude
+					if d < nearestDist then nearest, nearestDist = m, d end
+				end
+			end
+
+			local targetHrp = nearest and nearest:FindFirstChild("HumanoidRootPart")
+			if nearest and targetHrp and nearestDist <= SHOOT_RANGE then
+				-- obróć się w stronę celu i strzelaj
+				local look = CFrame.lookAt(botHrp.Position, targetHrp.Position)
+				bot:PivotTo(CFrame.new(botHrp.Position) * (look - look.Position))
+				if os.clock() >= nextShot then
+					nextShot = os.clock() + FIRE_INTERVAL
+					local params = RaycastParams.new()
+					params.FilterType = Enum.RaycastFilterType.Exclude
+					params.FilterDescendantsInstances = {bot, char}
+					local dir = targetHrp.Position - botHrp.Position
+					local result = workspace:Raycast(botHrp.Position, dir.Unit * math.min(dir.Magnitude + 2, SHOOT_RANGE), params)
+					if result and result.Instance:IsDescendantOf(nearest) then
+						local zh = nearest:FindFirstChildOfClass("Humanoid")
+						if zh and zh.Health > 0 then
+							zh:TakeDamage(BOT_DAMAGE)
+						end
+					-- dźwięk strzału (3D) u klientów
+						local sf = Remotes:FindFirstChild("ShotFired")
+						if sf then sf:FireAllClients(-1, botHrp.Position, "Vanguard") end
+					end
+				end
+				-- trzymaj dystans, nie wchodź na zombie
+				if nearestDist < 12 then
+					humanoid:MoveTo(botHrp.Position - (targetHrp.Position - botHrp.Position).Unit * 6)
+				end
+			else
+				-- podążaj za właścicielem
+				if (hrp.Position - botHrp.Position).Magnitude > FOLLOW_DIST then
+					humanoid:MoveTo(hrp.Position + Vector3.new(math.random(-3, 3), 0, math.random(-3, 3)))
+				end
+			end
+		end
+	end)
+end
+
+local function spawnBots(owner, count)
+	count = math.clamp(math.floor(count or 1), 1, 4)
+	for _ = 1, count do
+		local bot = makeBot(owner)
+		if bot then
+			local humanoid = bot:FindFirstChildOfClass("Humanoid")
+			if humanoid then
+				botAI(bot, humanoid, owner)
+			end
+		end
+	end
+end
+
+_G.BotService = { spawnBots = spawnBots }
+print("[BotService] Aktywny (R15 Marine + animacje + ragdoll)")
