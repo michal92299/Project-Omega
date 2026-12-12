@@ -1,0 +1,234 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CollectionService = game:GetService("CollectionService")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local GameConfig = require(Shared.GameConfig)
+local BleedEffects = require(script.Parent:WaitForChild("BleedEffects"))
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+
+-- Killfeed remote (jeśli nie istnieje)
+if not Remotes:FindFirstChild("Killfeed") then
+	local kf = Instance.new("RemoteEvent")
+	kf.Name = "Killfeed"
+	kf.Parent = Remotes
+end
+-- Broadcast strzałów (dźwięk 3D u innych klientów)
+if not Remotes:FindFirstChild("ShotFired") then
+	local sf = Instance.new("RemoteEvent")
+	sf.Name = "ShotFired"
+	sf.Parent = Remotes
+end
+
+-- // Stan graczy: {[userId] = {LastShot = 0, Ammo = {[weaponId] = n}, Reloading = false}}
+local combat: {[number]: any} = {}
+
+local function getCombatState(player: Player)
+	local st = combat[player.UserId]
+	if not st then
+		st = {LastShot = 0, LastWeapon = "", Ammo = {}}
+		combat[player.UserId] = st
+	end
+	return st
+end
+
+local function maxAmmo(weaponId: string): number
+	local w = GameConfig.GetWeapon(weaponId)
+	if not w then return 30 end
+	-- ammo wg. loadoutu gracza byłoby idealne; na razie baza + magazynek standardowy
+	return w.Stats.MagSize
+end
+
+-- // Tarcze: respawn po zniszczeniu
+local function killTarget(target: Instance)
+	target.Transparency = 0.85
+	target:SetAttribute("Dead", true)
+	task.delay(3, function()
+		if target and target.Parent then
+			target.Transparency = 0
+			target:SetAttribute("Health", target:GetAttribute("MaxHealth") or 100)
+			target:SetAttribute("Dead", false)
+		end
+	end)
+end
+
+local function damageTarget(target: Instance, amount: number): boolean
+	if target:GetAttribute("Dead") then return false end
+	local hp = (target:GetAttribute("Health") or 100) - amount
+	if hp <= 0 then
+		killTarget(target)
+		return true -- zabita
+	else
+		target:SetAttribute("Health", hp)
+		return false
+	end
+end
+
+-- // WeaponFire
+Remotes.WeaponFire.OnServerEvent:Connect(function(player, weaponId, direction)
+	local st = getCombatState(player)
+
+	-- walidacje podstawowe
+	-- UWAGA: typeof() zamiast type() — Vector3 to userdata, type() zwróciłby "userdata"
+	-- i odrzucił KAŻDY strzał (zombie nie ginęły właśnie przez to)
+	if typeof(weaponId) ~= "string" or typeof(direction) ~= "Vector3" then return end
+	local weapon = GameConfig.GetWeapon(weaponId)
+	if not weapon then return end
+
+	local character = player.Character
+	if not character then return end
+	local head = character:FindFirstChild("Head")
+	if not head then return end
+
+	-- kierunek musi być sensownym wektorem jednostkowym
+	if direction.Magnitude < 0.5 or direction.Magnitude > 1.5 then return end
+	direction = direction.Unit
+
+	-- zmiana broni -> reset timera (przeladowanie/podniesienie)
+	if st.LastWeapon ~= weaponId then
+		st.LastWeapon = weaponId
+		st.LastShot = 0
+		st.Ammo[weaponId] = maxAmmo(weaponId)
+	end
+
+	-- szybkostrzelność (z 10% tolerancją na opóźnienia sieci)
+	local minInterval = 60 / (weapon.Stats.FireRate * 1.1)
+	local now = os.clock()
+	if now - st.LastShot < minInterval then return end
+
+	-- amunicja
+	if (st.Ammo[weaponId] or 0) <= 0 then return end
+	st.Ammo[weaponId] -= 1
+	st.LastShot = now
+
+	-- broadcast: pozycja strzału dla dźwięku 3D u innych graczy
+	Remotes.ShotFired:FireAllClients(player.UserId, head.Position, weaponId)
+
+	-- raycast z głowy gracza
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = {character}
+	local result = workspace:Raycast(head.Position, direction * 500, params)
+	if not result then return end
+
+	local hit = result.Instance
+	local hitCharacter = hit.Parent
+	if hitCharacter and hitCharacter:GetAttribute("IsZombie") and hitCharacter:FindFirstChildOfClass("Humanoid") then
+		-- zombie!
+		local zhum = hitCharacter:FindFirstChildOfClass("Humanoid")
+		if zhum and zhum.Health > 0 then
+			local dmg = weapon.Stats.Damage
+			if hit.Name == "Head" then dmg = math.floor(dmg * 2) end -- headshot
+			zhum:TakeDamage(dmg)
+			-- rozbryzg krwi przy trafieniu
+			BleedEffects.bloodBurst(result.Position, result.Normal, hit.Name == "Head" and 1.8 or 1.1)
+			Remotes.HitConfirm:FireClient(player, {Hit = true, Killed = zhum.Health <= 0, Damage = dmg})
+			if zhum.Health <= 0 then
+			local ps = _G.ProfileService
+			if ps and ps.addXP then
+				ps.addXP(player, 75)
+				local profile = ps.GetProfile and ps.GetProfile(player)
+				if profile then
+					profile.Credits += 35
+					profile.Stats.Kills += 1
+					Remotes.ProfileUpdated:FireClient(player, profile)
+				end
+			end
+			end
+		end
+	elseif hitCharacter and hitCharacter:FindFirstChildOfClass("Humanoid") then
+		-- trafienie w postać gracza
+		local victim = Players:GetPlayerFromCharacter(hitCharacter)
+		if victim and victim ~= player then
+			-- friendly fire off: ten sam zespół = brak obrażeń
+			local myTeam = player.Team
+			local victimTeam = victim.Team
+			if myTeam and victimTeam and myTeam == victimTeam then
+				Remotes.HitConfirm:FireClient(player, {Hit = false})
+				return
+			end
+			local humanoid = hitCharacter:FindFirstChildOfClass("Humanoid")
+			if humanoid and humanoid.Health > 0 then
+				local dist = (result.Position - head.Position).Magnitude
+				local falloff = 1
+				if dist > weapon.Stats.Range then
+					falloff = math.max(0.35, 1 - (dist - weapon.Stats.Range) / 150)
+				end
+				local dmg = math.floor(weapon.Stats.Damage * falloff)
+			humanoid:TakeDamage(dmg)
+			-- rozbryzg krwi przy trafieniu w gracza
+			BleedEffects.bloodBurst(result.Position, result.Normal, 1.1)
+				Remotes.HitConfirm:FireClient(player, {Hit = true, Killed = humanoid.Health <= 0, Damage = dmg})
+				if humanoid.Health <= 0 then
+					-- nagroda za eliminację gracza
+				local ps = _G.ProfileService
+				if ps and ps.addXP then
+					ps.addXP(player, 100)
+					local profile = ps.GetProfile and ps.GetProfile(player)
+				if profile then
+					profile.Credits += 50
+					profile.Stats.Kills += 1
+					Remotes.ProfileUpdated:FireClient(player, profile)
+				end
+								end
+				Remotes.Killfeed:FireClient(player, {Killer = player.Name, Victim = victim.Name})
+				-- statystyka ofiary
+				local vProfile = ps.GetProfile and ps.GetProfile(victim)
+				if vProfile then
+					vProfile.Stats.Deaths += 1
+				end
+				-- punkt dla meczu
+				local matchApi = _G.MatchService
+				if matchApi and matchApi.onKill then
+					matchApi.onKill(player, victim)
+			end
+			end
+			end
+		end
+	elseif hit and hit.Name == "Target" and hit:GetAttribute("Health") then
+		local stats = weapon.Stats
+		-- spadek obrażeń z dystansem (prosty model)
+		local dist = (result.Position - head.Position).Magnitude
+		local falloff = 1
+		if dist > stats.Range then
+			falloff = math.max(0.35, 1 - (dist - stats.Range) / 150)
+		end
+		local dmg = math.floor(stats.Damage * falloff)
+		local killed = damageTarget(hit, dmg)
+
+		Remotes.HitConfirm:FireClient(player, {Hit = true, Killed = killed, Damage = dmg})
+
+		if killed then
+			-- XP + kredyty
+			local ps = _G.ProfileService
+		if ps and ps.addXP then
+			local leveled = ps.addXP(player, 50)
+			local profile = ps.GetProfile and ps.GetProfile(player)
+			if profile then
+				profile.Credits += 25
+				profile.Stats.Kills += 1
+				Remotes.ProfileUpdated:FireClient(player, profile)
+			end
+			end
+		end
+	else
+		-- trafienie w świat — potwierdź bez hitmarkera
+		Remotes.HitConfirm:FireClient(player, {Hit = false})
+	end
+end)
+
+-- // WeaponReload
+Remotes.WeaponReload.OnServerEvent:Connect(function(player, weaponId)
+	local st = getCombatState(player)
+	if type(weaponId) ~= "string" then return end
+	local weapon = GameConfig.GetWeapon(weaponId)
+	if not weapon then return end
+	st.Ammo[weaponId] = maxAmmo(weaponId)
+end)
+
+-- // Sprzątanie
+Players.PlayerRemoving:Connect(function(player)
+	combat[player.UserId] = nil
+end)
+
+print("[CombatService] Aktywny")
