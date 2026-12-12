@@ -1,0 +1,454 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local GameConfig = require(Shared.GameConfig)
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local GameState = Remotes:WaitForChild("GameState")
+
+local BR = GameConfig.BR
+
+-- // Remotes
+local function ensureRemote(name)
+	local r = Remotes:FindFirstChild(name)
+	if not r then
+		r = Instance.new("RemoteEvent")
+		r.Name = name
+		r.Parent = Remotes
+	end
+	return r
+end
+local QueueStatus = ensureRemote("QueueStatus")
+local LeaveQueue = ensureRemote("LeaveQueue")
+local MapVoteStart = ensureRemote("MapVoteStart")
+local MapVote = ensureRemote("MapVote")
+local MapVoteResult = ensureRemote("MapVoteResult")
+local ZombiesChoice = ensureRemote("ZombiesChoice")
+
+-- ============================================================
+-- BATTLE ROYALE — kolejka + lobby w mieście
+-- ============================================================
+local brQueue = {Ranked = {}, Unranked = {}}
+local brSearching = {Ranked = false, Unranked = false}
+local brCity = {Ranked = nil, Unranked = nil}
+
+local function brNotify(gameType)
+	local city = brCity[gameType]
+	local total = #brQueue[gameType] + (city and #city.players or 0)
+	for _, e in ipairs(brQueue[gameType]) do
+		QueueStatus:FireClient(e.player, "Searching", total, BR.MaxPlayers, gameType)
+	end
+	if city then
+		for _, p in ipairs(city.players) do
+			QueueStatus:FireClient(p, "CityLobby", #city.players, BR.MaxPlayers, gameType)
+		end
+	end
+end
+
+local function removeFromBR(player)
+	for _, gameType in ipairs({"Ranked", "Unranked"}) do
+		for i = #brQueue[gameType], 1, -1 do
+			if brQueue[gameType][i].player == player then
+				table.remove(brQueue[gameType], i)
+			end
+		end
+		local city = brCity[gameType]
+		if city then
+			for i = #city.players, 1, -1 do
+				if city.players[i] == player then
+					table.remove(city.players, i)
+				end
+			end
+		end
+	end
+end
+
+local function sendToCity(player, city, squad)
+	table.insert(city.players, player)
+	city.squads[player] = squad
+	local char = player.Character
+	if char then
+		char:PivotTo(CFrame.new(city.map.Spawn))
+	end
+	player:SetAttribute("DeployedMode", "BR")
+	player:SetAttribute("DeployedMap", city.map.Id)
+	GameState:FireClient(player, "Deployed", "BR", city.map.Id)
+end
+
+local function startCityGathering(gameType, city)
+	task.spawn(function()
+		-- pojazdy dostępne już w lobby miasta
+		local vs = _G.VehicleService
+		if vs and vs.spawnVehicles then
+			task.spawn(vs.spawnVehicles)
+		end
+		local t0 = os.clock()
+		while brCity[gameType] == city do
+			task.wait(1)
+			-- usuń graczy, którzy wyszli z gry
+			for i = #city.players, 1, -1 do
+				if not city.players[i].Parent then
+					table.remove(city.players, i)
+			end
+			end
+			brNotify(gameType)
+			if #city.players >= BR.MaxPlayers or os.clock() - t0 >= BR.CityLobbyTimeout then
+				brCity[gameType] = nil
+				local brs = _G.BRService
+				if brs and #city.players >= 1 then
+					brs.startPlane(city.players, city.map, gameType, city.squads)
+			end
+				break
+			end
+		end
+	end)
+end
+
+local function startBRSearch(gameType)
+	if brSearching[gameType] then return end
+	brSearching[gameType] = true
+	task.spawn(function()
+		local t0 = os.clock()
+		while brSearching[gameType] do
+			task.wait(1)
+			local queue = brQueue[gameType]
+			for i = #queue, 1, -1 do
+				if not queue[i].player.Parent then
+					table.remove(queue, i)
+				end
+			end
+			brNotify(gameType)
+			local elapsed = os.clock() - t0
+			if #queue >= BR.MinQueuePlayers or elapsed >= BR.QueueTimeout then
+				if #queue >= 1 then
+					local city = brCity[gameType]
+					if city then
+						-- miasto już trwa — dołącz oczekujących
+						for _, e in ipairs(queue) do
+							sendToCity(e.player, city, e.squad)
+						end
+						brNotify(gameType)
+					else
+						-- losowa mapa BR i przejście do miasta
+						local map = GameConfig.GetRandomMap("BR")
+						if map then
+							local newCity = {players = {}, squads = {}, map = map}
+							brCity[gameType] = newCity
+							for _, e in ipairs(queue) do
+								sendToCity(e.player, newCity, e.squad)
+							end
+							startCityGathering(gameType, newCity)
+						end
+					end
+					brQueue[gameType] = {}
+				end
+				brSearching[gameType] = false
+				break
+			end
+		end
+	end)
+end
+
+local function joinBR(player, gameType, squad)
+	-- aktywne miasto? dołącz prosto do niego
+	local city = brCity[gameType]
+	if city then
+		sendToCity(player, city, squad)
+		brNotify(gameType)
+		return
+	end
+	removeFromBR(player)
+	table.insert(brQueue[gameType], {player = player, squad = squad})
+	brNotify(gameType)
+	startBRSearch(gameType)
+end
+
+-- ============================================================
+-- MULTIPLAYER — kolejka + głosowanie na mapę
+-- ============================================================
+local mpVotes = {} -- key -> {players, votes, mode, endsAt}
+
+local function mpKey(mode, gameType)
+	return mode .. "_" .. gameType
+end
+
+local function voteOptions()
+	local options = {}
+	for _, m in ipairs(GameConfig.GetMapsByCategory("MP")) do
+		table.insert(options, {Id = m.Id, Name = m.Name})
+	end
+	return options
+end
+
+local function finishVote(key)
+	local vote = mpVotes[key]
+	if not vote then return end
+	mpVotes[key] = nil
+	local maps = GameConfig.GetMapsByCategory("MP")
+	-- podlicz głosy
+	local tally = {}
+	for _, mapId in pairs(vote.votes) do
+		tally[mapId] = (tally[mapId] or 0) + 1
+	end
+	local best, bestCount = maps[1], -1
+	for _, m in ipairs(maps) do
+		local c = tally[m.Id] or 0
+		if c > bestCount then
+			best, bestCount = m.Id, c
+		end
+	end
+	local map = GameConfig.GetMap(best) or maps[1]
+	MapVoteResult:FireAllClients(map.Name)
+	local ms = _G.MatchService
+	if not ms then return end
+	for _, p in ipairs(vote.players) do
+		if p.Parent then
+			p:SetAttribute("DeployedMode", "MP")
+			p:SetAttribute("DeployedMap", map.Id)
+		end
+	end
+	ms.startMatch(vote.mode, map.Id)
+	for _, p in ipairs(vote.players) do
+		if p.Parent then
+			GameState:FireClient(p, "Deployed", vote.mode, map.Id)
+		end
+	end
+	print("[Matchmaking] Mecz " .. vote.mode .. " na mapie " .. map.Name .. " (głosowanie)")
+end
+
+local function joinMP(player, mode, gameType)
+	local ms = _G.MatchService
+	if not ms then return end
+	if ms.isActive() then
+		-- dołącz do trwającego meczu
+		player:SetAttribute("DeployedMode", "MP")
+		local mapId = ms.getMapId and ms.getMapId()
+		if mapId then
+			player:SetAttribute("DeployedMap", mapId)
+		end
+		if ms.joinPlayer then ms.joinPlayer(player) end
+		GameState:FireClient(player, "Deployed", mode, mapId)
+		return
+	end
+	-- kolejka + głosowanie na mapę
+	local key = mpKey(mode, gameType)
+	local vote = mpVotes[key]
+	local options = voteOptions()
+	if vote then
+		if not table.find(vote.players, player) then
+			table.insert(vote.players, player)
+		end
+		local remain = math.max(1, math.ceil(vote.endsAt - os.clock()))
+		MapVoteStart:FireClient(player, options, remain)
+		QueueStatus:FireClient(player, "Voting", #vote.players, mode, gameType)
+	else
+		vote = {players = {player}, votes = {}, mode = mode, endsAt = os.clock() + GameConfig.MapVoteTime}
+		mpVotes[key] = vote
+		MapVoteStart:FireClient(player, options, GameConfig.MapVoteTime)
+		QueueStatus:FireClient(player, "Voting", 1, mode, gameType)
+		task.spawn(function()
+			while mpVotes[key] == vote do
+				task.wait(0.5)
+				-- usuń graczy, którzy wyszli
+				for i = #vote.players, 1, -1 do
+					if not vote.players[i].Parent then
+						table.remove(vote.players, i)
+					end
+				end
+				if #vote.players == 0 then
+					mpVotes[key] = nil
+					break
+				end
+				if os.clock() >= vote.endsAt then
+					finishVote(key)
+					break
+				end
+			end
+		end)
+	end
+end
+
+-- ============================================================
+-- ZOMBIES — kolejka (max 5 graczy, 60s oczekiwania, potem wybór: solo / z botami)
+-- ============================================================
+local ZOMBIES_MAX = 5
+local ZOMBIES_WAIT = 60
+local zombiesQueue: {Player} = {}
+local zombiesSearching = false
+local zombiesSessionBots = 0 -- boty już dodane do aktywnej sesji
+
+local function activeZombiesMapId(): string?
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr:GetAttribute("DeployedMode") == "Zombies" then
+			local id = plr:GetAttribute("DeployedMap")
+			if id and GameConfig.GetMap(id) then return id end
+		end
+	end
+	return nil
+end
+
+local function deployZombiesSession(session: {Player})
+	-- jeśli sesja zombies już trwa, użyj tej samej mapy
+	local existingId = activeZombiesMapId()
+	local map = (existingId and GameConfig.GetMap(existingId)) or GameConfig.GetRandomMap("Zombies")
+	if not map then return end
+
+	local zs = _G.ZombieService
+	if zs and not zs.isActive() then zs.setActive(true) end
+
+	local humans = 0
+	for _, p in ipairs(session) do
+		if p.Parent then humans += 1 end
+	end
+
+	for _, p in ipairs(session) do
+		if p.Parent then
+			p:SetAttribute("DeployedMode", "Zombies")
+			p:SetAttribute("DeployedMap", map.Id)
+			local char = p.Character
+			if char then char:PivotTo(CFrame.new(map.Spawn)) end
+			GameState:FireClient(p, "Deployed", "Zombies", map.Id)
+		end
+	end
+	print("[Matchmaking] Sesja Zombies: " .. humans .. " graczy na mapie " .. map.Name)
+
+	-- pytanie o solo/boty tylko przy nowej sesji — przy dołączaniu do trwającej sesji
+	-- skład (w tym boty) jest już ustalony, więc nie pytamy ponownie
+	if existingId == nil then
+		local remainingBots = math.max(0, ZOMBIES_MAX - humans - zombiesSessionBots)
+		for _, p in ipairs(session) do
+				if p.Parent then
+				ZombiesChoice:FireClient(p, "Ask", remainingBots)
+			end
+		end
+	end
+end
+
+local function startZombiesSearch()
+	if zombiesSearching then return end
+	zombiesSearching = true
+	local deadline = os.clock() + ZOMBIES_WAIT
+	task.spawn(function()
+		while zombiesSearching do
+			task.wait(1)
+			-- usuń graczy, którzy wyszli z gry
+			for i = #zombiesQueue, 1, -1 do
+				if not zombiesQueue[i].Parent then
+					table.remove(zombiesQueue, i)
+			end
+			end
+			for _, p in ipairs(zombiesQueue) do
+				local left = math.max(0, math.ceil(deadline - os.clock()))
+				QueueStatus:FireClient(p, "ZombiesWaiting", #zombiesQueue, ZOMBIES_MAX, left)
+			end
+			if #zombiesQueue == 0 then
+				zombiesSearching = false
+				break
+			end
+			if #zombiesQueue >= ZOMBIES_MAX or os.clock() >= deadline then
+				local session = zombiesQueue
+				zombiesQueue = {}
+				zombiesSearching = false
+				deployZombiesSession(session)
+				break
+			end
+		end
+	end)
+end
+
+local function removeFromZombies(player: Player)
+	local idx = table.find(zombiesQueue, player)
+	if idx then table.remove(zombiesQueue, idx) end
+end
+
+local function joinZombies(player: Player)
+	removeFromBR(player)
+	removeFromZombies(player)
+	table.insert(zombiesQueue, player)
+	QueueStatus:FireClient(player, "ZombiesWaiting", #zombiesQueue, ZOMBIES_MAX, ZOMBIES_WAIT)
+	startZombiesSearch()
+end
+
+-- wybór gracza po upływie czasu oczekiwania: solo / boty
+ZombiesChoice.OnServerEvent:Connect(function(player, choice)
+	if player:GetAttribute("DeployedMode") ~= "Zombies" then return end
+	if choice == "Bots" then
+		-- boty uzupełniają sesję do 5 uczestników
+		local humans = 0
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr:GetAttribute("DeployedMode") == "Zombies" then humans += 1 end
+		end
+		local toSpawn = math.clamp(ZOMBIES_MAX - humans - zombiesSessionBots, 0, ZOMBIES_MAX - 1)
+		if toSpawn > 0 then
+			zombiesSessionBots += toSpawn
+			local bs = _G.BotService
+			if bs and bs.spawnBots then
+				bs.spawnBots(player, toSpawn)
+				print("[Matchmaking] " .. player.Name .. " gra z " .. toSpawn .. " botami")
+			end
+		end
+	elseif choice == "Solo" then
+		print("[Matchmaking] " .. player.Name .. " gra sam")
+	end
+end)
+
+-- reset licznika botów, gdy sesja się kończy (nikt nie jest w trybie Zombies)
+
+task.spawn(function()
+	while true do
+		task.wait(5)
+		if activeZombiesMapId() == nil and zombiesSessionBots > 0 then
+			zombiesSessionBots = 0
+		end
+	end
+end)
+
+-- ============================================================
+-- Zdarzenia
+-- ============================================================
+LeaveQueue.OnServerEvent:Connect(function(player)
+	removeFromBR(player)
+	removeFromZombies(player)
+	for key, vote in pairs(mpVotes) do
+		for i, p in ipairs(vote.players) do
+			if p == player then
+				table.remove(vote.players, i)
+			end
+		end
+		vote.votes[player] = nil
+	end
+	QueueStatus:FireClient(player, "Left")
+end)
+
+MapVote.OnServerEvent:Connect(function(player, mapId)
+	if type(mapId) ~= "string" then return end
+	local map = GameConfig.GetMap(mapId)
+	if not map or map.Category ~= "MP" then return end
+	for _, vote in pairs(mpVotes) do
+		if table.find(vote.players, player) then
+			vote.votes[player] = mapId
+			break
+		end
+	end
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+	removeFromBR(player)
+	removeFromZombies(player)
+	for key, vote in pairs(mpVotes) do
+		for i, p in ipairs(vote.players) do
+			if p == player then
+				table.remove(vote.players, i)
+			end
+		end
+		vote.votes[player] = nil
+	end
+end)
+
+_G.MatchmakingService = {
+	joinBR = joinBR,
+	joinMP = joinMP,
+	joinZombies = joinZombies,
+}
+
+print("[MatchmakingService] Aktywny")
