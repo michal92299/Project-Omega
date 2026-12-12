@@ -1,0 +1,88 @@
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local GameConfig = require(Shared.GameConfig)
+
+-- bronie dostępne na gablotach (kolejne sloty gablot)
+local RACK_WEAPONS = {
+	"Vanguard", "Spectre", "Warden", "Bastion",
+	"Longshot", "Raptor", "Havoc", "Judge",
+	"Reaper", "Colossus", "Widow", "Sidewinder",
+}
+
+-- spawn strzelnicy (kierunek "przodu" gablot)
+local RANGE_SPAWN = Vector3.new(4000, 3, -194)
+
+local function buildRackSlots()
+	local rangeFolder = workspace:FindFirstChild("TrainingRange")
+	if not rangeFolder then
+		print("[RangeService] Brak folderu TrainingRange — gabloty nie zostały zbudowane")
+		return
+	end
+
+	local slotIndex = 0
+	for _, rack in ipairs(rangeFolder:GetChildren()) do
+		if rack:IsA("Model") and string.find(rack.Name, "Rifle Rack") then
+			local ok, cf, size = pcall(function() return rack:GetBoundingBox() end)
+			if not ok or not cf then continue end
+
+			-- najdłuższa oś pozioma gabloty = oś slotów z bronią
+			local axis, length
+			if size.X >= size.Z then
+				axis, length = cf.XVector, size.X
+			else
+				axis, length = cf.ZVector, size.Z
+			end
+
+			local slots = 6
+			for i = 1, slots do
+				slotIndex += 1
+				local weaponId = RACK_WEAPONS[((slotIndex - 1) % #RACK_WEAPONS) + 1]
+				local weapon = GameConfig.GetWeapon(weaponId)
+				if not weapon then continue end
+
+				-- pozycja slotu: wzdłuż osi gabloty, na wysokości broni
+				local t = (i - (slots + 1) / 2) / slots
+				local pos = cf.Position + axis * (t * length) + Vector3.new(0, 1.2, 0)
+				-- odsuń slot lekko w stronę spawnu (przód gabloty)
+				local toSpawn = (RANGE_SPAWN - pos) * Vector3.new(1, 0, 1)
+				if toSpawn.Magnitude > 0.01 then
+					pos += toSpawn.Unit * 2
+				end
+
+				local pedestal = Instance.new("Part")
+				pedestal.Name = "RangeSlot_" .. weaponId
+				pedestal.Size = Vector3.new(1.4, 2.4, 1.4)
+				pedestal.CFrame = CFrame.new(pos)
+				pedestal.Anchored = true
+				pedestal.CanCollide = false
+				pedestal.CanQuery = false
+				pedestal.CanTouch = false
+				pedestal.Transparency = 1
+				pedestal.CastShadow = false
+				pedestal.Parent = rangeFolder
+
+				local prompt = Instance.new("ProximityPrompt")
+				prompt.ActionText = "WEŹ: " .. weapon.Name
+				prompt.ObjectText = "GABLOTA — BROŃ TESTOWA"
+				prompt.HoldDuration = 0.3
+				prompt.MaxActivationDistance = 9
+				prompt.RequiresLineOfSight = false
+				prompt.Parent = pedestal
+
+				prompt.Triggered:Connect(function(plr)
+					if plr:GetAttribute("DeployedMode") ~= "Range" then return end
+					if plr:GetAttribute("RangeWeapon") == weaponId then
+						-- ta sama broń = odłóż ją na gablotę
+						plr:SetAttribute("RangeWeapon", nil)
+					else
+						plr:SetAttribute("RangeWeapon", weaponId)
+					end
+				end)
+			end
+		end
+	end
+	print("[RangeService] Gabloty strzelnicy gotowe (" .. slotIndex .. " slotów broni)")
+end
+
+buildRackSlots()
