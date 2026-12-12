@@ -1,1 +1,38 @@
+name: CI
 
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  luau:
+    name: Składnia Luau
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pobierz Luau
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/luau.zip" https://github.com/luau-lang/luau/releases/download/0.750/luau-ubuntu.zip
+          unzip -q "$RUNNER_TEMP/luau.zip" -d "$RUNNER_TEMP/luau"
+          chmod +x "$RUNNER_TEMP/luau/luau-compile"
+      - name: Kompiluj skrypty
+        run: |
+          status=0
+          while IFS= read -r -d '' file; do
+            "$RUNNER_TEMP/luau/luau-compile" --null "$file" || { echo "::error file=$file::Błąd kompilacji"; status=1; }
+          done < <(find scripts -type f -print0)
+          exit $status
+
+  website:
+    name: Strona
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm run check
+        working-directory: website
