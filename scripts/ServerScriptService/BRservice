@@ -1,0 +1,336 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local GameConfig = require(Shared.GameConfig)
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+
+local BR = GameConfig.BR
+
+local function ensureRemote(name)
+	local r = Remotes:FindFirstChild(name)
+	if not r then
+		r = Instance.new("RemoteEvent")
+		r.Name = name
+		r.Parent = Remotes
+	end
+	return r
+end
+local DropRequest = ensureRemote("DropRequest")
+local BRState = ensureRemote("BRState")
+
+-- // Budowa modelu samolotu transportowego (przód = -Z, zgodnie z CFrame.lookAt)
+local function buildPlane()
+	local model = Instance.new("Model")
+	model.Name = "BR_Plane"
+
+	local function part(name, size, color, offset)
+		local p = Instance.new("Part")
+		p.Name = name
+		p.Size = size
+		p.Color = color
+		p.Material = Enum.Material.Metal
+		p.Anchored = true
+		p.CanCollide = false
+		p.CFrame = CFrame.new(offset)
+		p.Parent = model
+		return p
+	end
+
+	local body = Color3.fromRGB(75, 80, 90)
+	local dark = Color3.fromRGB(50, 54, 62)
+
+	-- kadłub
+	part("Fuselage", Vector3.new(10, 12, 60), body, Vector3.new(0, 0, 0))
+	-- kokpit
+	part("Cockpit", Vector3.new(8, 8, 8), dark, Vector3.new(0, 2, -30))
+	-- skrzydła
+	part("Wing", Vector3.new(70, 1.5, 12), body, Vector3.new(0, 3, -2))
+	-- usterzenie
+	part("Fin", Vector3.new(1.5, 14, 8), dark, Vector3.new(0, 8, 27))
+	part("Stabilizer", Vector3.new(24, 1.5, 8), dark, Vector3.new(0, 3, 28))
+	-- podłoga ładowni (na niej stoją gracze)
+	part("BayFloor", Vector3.new(10, 1, 56), dark, Vector3.new(0, -6.5, 2))
+	-- boki ładowni (niskie bariery)
+	part("RailL", Vector3.new(1, 2, 56), body, Vector3.new(-5, -5, 2))
+	part("RailR", Vector3.new(1, 2, 56), body, Vector3.new(5, -5, 2))
+
+	model.PrimaryPart = model:FindFirstChild("Fuselage")
+	return model
+end
+
+-- // Gracze w samolocie: {player = {hrp, rel}}
+local aboard = {}
+local planeModel = nil
+local flightConn = nil
+
+local function stopFlight()
+	if flightConn then
+		flightConn:Disconnect()
+		flightConn = nil
+	end
+	if planeModel then
+		planeModel:Destroy()
+		planeModel = nil
+	end
+end
+
+-- // Wyskok gracza ze spadochronem
+local function eject(player)
+	local info = aboard[player]
+	if not info then return end
+	aboard[player] = nil
+	player:SetAttribute("AboardPlane", false)
+
+	local hrp = info.hrp
+	if not hrp or not hrp.Parent then return end
+	hrp.Anchored = false
+	hrp.AssemblyLinearVelocity = Vector3.new(0, 0, -BR.PlaneSpeed * 0.25)
+
+	-- spadochron: powolne opadanie
+	local attach = hrp:FindFirstChild("RootAttachment")
+	if attach then
+		local lv = Instance.new("LinearVelocity")
+		lv.Attachment0 = attach
+		lv.MaxForce = math.huge
+		lv.VectorVelocity = Vector3.new(0, -30, 0)
+		lv.RelativeTo = Enum.ActuatorRelativeTo.World
+		lv.Parent = hrp
+
+		-- baldachim nad gracza
+		local canopy = Instance.new("Part")
+		canopy.Name = "Parachute"
+		canopy.Shape = Enum.PartType.Ball
+		canopy.Size = Vector3.new(14, 5, 14)
+		canopy.Color = Color3.fromRGB(200, 60, 60)
+		canopy.Material = Enum.Material.Fabric
+		canopy.CanCollide = false
+		canopy.Anchored = false
+		canopy.CFrame = hrp.CFrame * CFrame.new(0, 8, 0)
+		local weld = Instance.new("WeldConstraint")
+		weld.Part0 = hrp
+		weld.Part1 = canopy
+		weld.Parent = canopy
+		canopy.Parent = hrp.Parent
+
+		-- opadanie aż blisko ziemi
+		task.spawn(function()
+			local params = RaycastParams.new()
+			params.FilterType = Enum.RaycastFilterType.Exclude
+			local ignore = {hrp.Parent, canopy}
+			for _, d in ipairs(hrp.Parent:GetDescendants()) do
+				if d:IsA("BasePart") then table.insert(ignore, d) end
+			end
+			params.FilterDescendantsInstances = ignore
+			while hrp.Parent and lv.Parent do
+				task.wait(0.2)
+				local ray = workspace:Raycast(hrp.Position, Vector3.new(0, -500, 0), params)
+				if ray and hrp.Position.Y - ray.Position.Y < 15 then
+					lv:Destroy()
+					canopy:Destroy()
+					break
+				end
+			end
+			canopy:Destroy()
+			lv:Destroy()
+		end)
+	end
+end
+
+DropRequest.OnServerEvent:Connect(function(player)
+	if aboard[player] then
+		eject(player)
+	end
+end)
+
+-- aktualny mecz (czyszczenie przy wyjściu gracza z gry)
+local currentMatch = nil
+
+Players.PlayerRemoving:Connect(function(plr)
+	if aboard[plr] then
+		aboard[plr] = nil
+	end
+	if currentMatch and currentMatch.alive[plr] then
+		currentMatch.alive[plr] = nil
+		task.spawn(currentMatch.checkWin)
+	end
+end)
+
+-- // Start meczu: samolot nad miastem
+local function startPlane(players, map, gameType, squads)
+	stopFlight()
+	aboard = {}
+
+	-- nowy mecz: wyczyść broń z poprzednich łupów
+	for _, plr in ipairs(players) do
+		plr:SetAttribute("BRPrimary", nil)
+		plr:SetAttribute("BRSecondary", nil)
+	end
+
+	local center = map.CityCenter or map.Spawn
+	local alt = (center and center.Y or 0) + BR.PlaneAltitude
+	local halfRoute = 1500
+	local startPos = Vector3.new(center.X - halfRoute, alt, center.Z)
+	local endPos = Vector3.new(center.X + halfRoute, alt, center.Z)
+	local dir = (endPos - startPos).Unit
+
+	planeModel = buildPlane()
+	planeModel.Parent = workspace
+	planeModel:PivotTo(CFrame.lookAt(startPos, startPos + dir))
+
+	-- skład drużyn (Solo = każdy osobno, Duo/Ekipa = grupy)
+	local teamOf = {}
+	local byPref = {Solo = {}, Duo = {}, Squad = {}}
+	for _, plr in ipairs(players) do
+		local pref = squads[plr] or "Solo"
+		if not byPref[pref] then byPref[pref] = {} end
+		table.insert(byPref[pref], plr)
+	end
+	local teamId = 0
+	for _, pref in ipairs({"Solo", "Duo", "Squad"}) do
+		local size = (pref == "Solo" and 1) or (pref == "Duo" and 2) or 4
+		local list = byPref[pref] or {}
+		for i, plr in ipairs(list) do
+			if i % size == 1 then teamId += 1 end
+			teamOf[plr] = teamId
+		end
+	end
+
+	-- wejście graczy na pokład
+	local alive = {}
+	local boarded = 0
+	for i, plr in ipairs(players) do
+		if plr.Parent and plr:GetAttribute("DeployedMode") == "BR" then
+			local char = plr.Character
+			local hrp = char and char:FindFirstChild("HumanoidRootPart")
+			if hrp then
+				-- pozycja w ładowni: dwa rzędy wzdłuż kadłuba
+				local rel = CFrame.new((i % 2 == 0) and 3 or -3, -4.8, 20 - math.floor(i / 2) * 4)
+				hrp.Anchored = true
+				hrp.CFrame = planeModel:GetPivot() * rel
+				aboard[plr] = {hrp = hrp, rel = rel}
+				alive[plr] = true
+				boarded += 1
+				plr:SetAttribute("AboardPlane", true)
+				BRState:FireClient(plr, "Aboard", #players)
+			end
+		end
+	end
+	if boarded == 0 then
+		stopFlight()
+		return
+	end
+	BRState:FireAllClients("Alive", boarded)
+
+	-- rozrzuć łupy po mieście (bronie, apteczki, kredyty)
+	local ls = _G.LootService
+	if ls and ls.spawnLoot then
+		task.spawn(ls.spawnLoot)
+	end
+
+	-- eliminacje i warunek zwycięstwa
+	local function checkWin()
+		local teamsLeft = {}
+		local aliveList = {}
+		for plr, isAlive in pairs(alive) do
+			if isAlive and plr.Parent then
+				teamsLeft[teamOf[plr]] = true
+				table.insert(aliveList, plr)
+			end
+		end
+		local teamCount = 0
+		for _ in pairs(teamsLeft) do teamCount += 1 end
+		if #aliveList <= 1 or teamCount <= 1 then
+			-- koniec meczu
+			local winners = {}
+			for _, plr in ipairs(aliveList) do
+				table.insert(winners, plr.Name)
+				local ps = _G.ProfileService
+				if ps and ps.GetProfile then
+					local profile = ps.GetProfile(plr)
+					if profile then
+						profile.Stats.Wins += 1
+						profile.Stats.Matches += 1
+						profile.Credits += 300
+						ps.addXP(plr, 500)
+						Remotes.ProfileUpdated:FireClient(plr, profile)
+					end
+				end
+			end
+			BRState:FireAllClients("Win", table.concat(winners, ", "))
+			stopFlight()
+			-- sprzątnij łupy i pojazdy po meczu
+			local ls = _G.LootService
+			if ls and ls.clearLoot then
+				task.spawn(ls.clearLoot)
+			end
+			local vs = _G.VehicleService
+			if vs and vs.clearVehicles then
+				task.spawn(vs.clearVehicles)
+			end
+			return true
+		end
+		return false
+	end
+
+	for plr in pairs(alive) do
+		local char = plr.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hum then
+				hum.Died:Connect(function()
+					if alive[plr] then
+						alive[plr] = nil
+						local count = 0
+						for _, a in pairs(alive) do
+								if a then count += 1 end
+						end
+						BRState:FireAllClients("Eliminated", plr.Name, count)
+						task.spawn(checkWin)
+					end
+				end)
+			end
+		end
+	currentMatch = {alive = alive, checkWin = checkWin}
+
+	-- lot samolotu
+	local flightStart = os.clock()
+	flightConn = RunService.Heartbeat:Connect(function(dt)
+		if not planeModel then return end
+		local pivot = planeModel:GetPivot()
+		local traveled = (pivot.Position - startPos).Magnitude
+		if traveled + BR.PlaneSpeed * dt >= halfRoute * 2 then
+			-- koniec trasy — automatyczny wyskok wszystkich
+			for plr in pairs(aboard) do
+				eject(plr)
+			end
+			stopFlight()
+			return
+		end
+		local newPos = pivot.Position + dir * (BR.PlaneSpeed * dt)
+		local newPivot = CFrame.lookAt(newPos, newPos + dir)
+		planeModel:PivotTo(newPivot)
+		for plr, info in pairs(aboard) do
+			if info.hrp and info.hrp.Parent then
+				info.hrp.CFrame = newPivot * info.rel
+			else
+				aboard[plr] = nil
+			end
+		end
+		-- wyskok po upływie czasu lotu też automatyczny (bezpiecznik)
+		if os.clock() - flightStart > BR.PlaneTime + 30 then
+			for plr in pairs(aboard) do
+				eject(plr)
+			end
+			stopFlight()
+		end
+	end)
+
+	print("[BRService] Samolot wystartował — graczy na pokładzie: " .. boarded)
+end
+
+_G.BRService = {
+	startPlane = startPlane,
+}
+
+print("[BRService] Aktywny")
