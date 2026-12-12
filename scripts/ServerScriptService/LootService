@@ -1,0 +1,261 @@
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local GameConfig = require(Shared.GameConfig)
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local WeaponModels = ReplicatedStorage:FindFirstChild("WeaponModels")
+
+-- rozkład łupów na punkt spawnu
+local LOOT_KINDS = {
+	{kind = "Weapon", weight = 45},
+	{kind = "Medkit", weight = 25},
+	{kind = "Credits", weight = 30},
+}
+
+-- wagi broni (częste: pistolet/SMG, rzadkie: LMG/snajperka)
+local WEAPON_WEIGHTS = {
+	Sidewinder = 30, Spectre = 22, Vanguard = 20, Warden = 14, Bastion = 9, Longshot = 5,
+}
+
+local lootFolder = nil
+local animConn = nil
+
+local function weightedPick(list, weightOf)
+	local total = 0
+	for _, item in ipairs(list) do
+		total += weightOf(item)
+	end
+	local roll = math.random() * total
+	for _, item in ipairs(list) do
+		roll -= weightOf(item)
+		if roll <= 0 then return item end
+	end
+	return list[#list]
+end
+
+local function addBillboard(parent, text, color)
+	local bb = Instance.new("BillboardGui")
+	bb.Size = UDim2.fromOffset(260, 34)
+	bb.StudsOffset = Vector3.new(0, 2.5, 0)
+	bb.AlwaysOnTop = true
+	bb.MaxDistance = 70
+	local tl = Instance.new("TextLabel")
+	tl.Size = UDim2.fromScale(1, 1)
+	tl.BackgroundTransparency = 1
+	tl.Font = Enum.Font.GothamBold
+	tl.TextScaled = true
+	tl.TextColor3 = color
+	tl.TextStrokeTransparency = 0.2
+	tl.Text = text
+	tl.Parent = bb
+	bb.Parent = parent
+end
+
+local function addPrompt(parent, objectText)
+	local pp = Instance.new("ProximityPrompt")
+	pp.ActionText = "Podnieś"
+	pp.ObjectText = objectText
+	pp.HoldDuration = 0
+	pp.MaxActivationDistance = 8
+	pp.RequiresLineOfSight = false
+	pp.Parent = parent
+	return pp
+end
+
+-- // Pickup broni — prawdziwy mesh broni lewitujący nad ziemią
+local function makeWeaponPickup(weaponId)
+	local weapon = GameConfig.GetWeapon(weaponId)
+	if not weapon then return nil end
+
+	local model
+	-- nowe bronie współdzielą mesh bazowy (ModelId) z własnym kolorem (Tint)
+	local modelId = weapon.ModelId or weaponId
+	local tpl = WeaponModels and WeaponModels:FindFirstChild(modelId)
+	if tpl then
+		model = tpl:Clone()
+		if weapon.Tint then
+			for _, c in ipairs(model:GetDescendants()) do
+				if c:IsA("BasePart") then c.Color = weapon.Tint end
+			end
+		end
+		local _, bounds = model:GetBoundingBox()
+		if bounds.X > 0.01 then
+			model:ScaleTo(1.5 / bounds.X)
+		end
+		for _, c in ipairs(model:GetDescendants()) do
+			if c:IsA("BasePart") then
+				c.Anchored = true
+				c.CanCollide = false
+				c.CanQuery = false
+				c.CanTouch = false
+				c.CastShadow = false
+			end
+		end
+	else
+		model = Instance.new("Model")
+		local p = Instance.new("Part")
+		p.Size = Vector3.new(1.5, 0.35, 0.25)
+		p.Color = Color3.fromRGB(85, 85, 95)
+		p.Material = Enum.Material.Metal
+		p.Anchored = true
+		p.Parent = model
+	end
+
+	model.Name = "LootWeapon_" .. weaponId
+	local primary = model:FindFirstChildWhichIsA("BasePart", true)
+	model.PrimaryPart = primary
+
+	addBillboard(primary, weapon.Name, Color3.fromRGB(230, 230, 230))
+	local pp = addPrompt(primary, weapon.Name .. "  •  " .. weapon.Class)
+	pp.Triggered:Connect(function(plr)
+		local slot = (weapon.Slot == "Secondary") and "BRSecondary" or "BRPrimary"
+		if plr:GetAttribute(slot) == weaponId then return end
+		plr:SetAttribute(slot, weaponId)
+		model:Destroy()
+	end)
+	return model
+end
+
+-- // Apteczka — biała skrzynka z czerwonym krzyżem, +50 HP
+local function makeMedkitPickup()
+	local model = Instance.new("Model")
+	model.Name = "LootMedkit"
+
+	local box = Instance.new("Part")
+	box.Name = "Box"
+	box.Size = Vector3.new(1.1, 0.7, 0.7)
+	box.Color = Color3.fromRGB(235, 235, 235)
+	box.Material = Enum.Material.SmoothPlastic
+	box.Anchored = true
+	box.Parent = model
+
+	-- czerwony krzyż na górnej ścianie
+	local crossV = Instance.new("Part")
+	crossV.Size = Vector3.new(0.18, 0.06, 0.5)
+	crossV.Color = Color3.fromRGB(220, 50, 50)
+	crossV.Material = Enum.Material.Neon
+	crossV.Anchored = true
+	crossV.Parent = model
+	local crossH = Instance.new("Part")
+	crossH.Size = Vector3.new(0.5, 0.06, 0.18)
+	crossH.Color = Color3.fromRGB(220, 50, 50)
+	crossH.Material = Enum.Material.Neon
+	crossH.Anchored = true
+	crossH.Parent = model
+
+	model.PrimaryPart = box
+	addBillboard(box, "APTECZKA +50 HP", Color3.fromRGB(120, 230, 140))
+	local pp = addPrompt(box, "Apteczka  •  +50 HP")
+	pp.Triggered:Connect(function(plr)
+		local char = plr.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if not hum or hum.Health <= 0 then return end
+		hum.Health = math.min(hum.MaxHealth, hum.Health + 50)
+		model:Destroy()
+	end)
+	return model
+end
+
+-- // Kredyty — złota skrzynka z gotówką
+local function makeCreditsPickup(amount)
+	local model = Instance.new("Model")
+	model.Name = "LootCredits"
+
+	local box = Instance.new("Part")
+	box.Name = "Box"
+	box.Size = Vector3.new(0.7, 0.5, 0.5)
+	box.Color = Color3.fromRGB(212, 175, 55)
+	box.Material = Enum.Material.Neon
+	box.Anchored = true
+	box.Parent = model
+
+	model.PrimaryPart = box
+	addBillboard(box, "KREDYTY +" .. amount, Color3.fromRGB(255, 210, 80))
+	local pp = addPrompt(box, "Kredyty  •  +" .. amount)
+	pp.Triggered:Connect(function(plr)
+		local ps = _G.ProfileService
+		if ps and ps.GetProfile then
+			local profile = ps.GetProfile(plr)
+			if profile then
+				profile.Credits += amount
+				Remotes.ProfileUpdated:FireClient(plr, profile)
+			end
+		end
+		model:Destroy()
+	end)
+	return model
+end
+
+-- // Sprzątanie łupów po meczu
+local function clearLoot()
+	if animConn then
+		animConn:Disconnect()
+		animConn = nil
+	end
+	if lootFolder then
+		lootFolder:Destroy()
+		lootFolder = nil
+	end
+end
+
+-- // Rozrzucenie łupów po punktach LootSpawn w mieście
+local function spawnLoot()
+	clearLoot()
+
+	local city = workspace:FindFirstChild("BR_City")
+	if not city then return end
+
+	lootFolder = Instance.new("Folder")
+	lootFolder.Name = "BRLoot"
+
+	local idx = 0
+	for _, d in ipairs(city:GetDescendants()) do
+		if d:IsA("BasePart") and d.Name == "LootSpawn" then
+			idx += 1
+			local kind = weightedPick(LOOT_KINDS, function(k) return k.weight end).kind
+			local pickup
+			if kind == "Weapon" then
+				local wid = weightedPick(GameConfig.Weapons, function(w) return WEAPON_WEIGHTS[w.Id] or 10 end).Id
+				pickup = makeWeaponPickup(wid)
+			elseif kind == "Medkit" then
+				pickup = makeMedkitPickup()
+			else
+				pickup = makeCreditsPickup(math.random(50, 200))
+			end
+			if pickup then
+				local pos = d.Position + Vector3.new(0, 1.2, 0)
+				pickup:SetAttribute("LootPos", pos)
+				pickup:SetAttribute("LootIdx", idx)
+				pickup:PivotTo(CFrame.new(pos))
+				pickup.Parent = lootFolder
+			end
+		end
+	end
+
+	lootFolder.Parent = workspace
+
+	-- animacja: obracanie + delikatne unoszenie się łupów
+	animConn = RunService.Heartbeat:Connect(function()
+		if not lootFolder or not lootFolder.Parent then return end
+		local t = os.clock()
+		for _, m in ipairs(lootFolder:GetChildren()) do
+			local pos = m:GetAttribute("LootPos")
+			local i = m:GetAttribute("LootIdx") or 0
+			if pos then
+				local bob = math.sin(t * 2 + i * 1.7) * 0.12
+				local yaw = t * 1.2 + i
+				m:PivotTo(CFrame.new(pos + Vector3.new(0, bob, 0)) * CFrame.Angles(0, yaw, 0))
+			end
+		end
+	end)
+
+	print("[LootService] Rozrzucono łupy: " .. idx .. " punktów spawnu")
+end
+
+_G.LootService = {
+	spawnLoot = spawnLoot,
+	clearLoot = clearLoot,
+}
+
+print("[LootService] Aktywny")
