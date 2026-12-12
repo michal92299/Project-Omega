@@ -1,0 +1,396 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local GameConfig = require(Shared.GameConfig)
+
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+
+if not Remotes:FindFirstChild("MatchState") then
+	local r = Instance.new("RemoteEvent")
+	r.Name = "MatchState"
+	r.Parent = Remotes
+end
+-- Scoreboard: klient żąda pełnego snapshotu statystyk (przytrzymanie Tab)
+if not Remotes:FindFirstChild("GetScoreboard") then
+	local rf = Instance.new("RemoteFunction")
+	rf.Name = "GetScoreboard"
+	rf.Parent = Remotes
+end
+-- Killstreaki: powiadomienia klienta o zdobytej nagrodzie za serię
+if not Remotes:FindFirstChild("Killstreak") then
+	local ks = Instance.new("RemoteEvent")
+	ks.Name = "Killstreak"
+	ks.Parent = Remotes
+end
+
+local ARENA_ALPHA_SPAWN = Vector3.new(0, 3, -680)
+local ARENA_BRAVO_SPAWN = Vector3.new(0, 3, -520)
+-- aktywna mapa meczu (z GameConfig.Maps)
+local currentMapId = "MP_Alpha"
+
+local function getMapConfig()
+	return GameConfig.GetMap(currentMapId) or GameConfig.GetMapsByCategory("MP")[1]
+end
+-- limity punktów wg. trybu
+local MODE_LIMITS = {
+	TDM = 30,
+	DOM = 100,
+	GUN = 5,
+	DUEL = 5,
+	SND = 4,
+	WARZONE50 = 75,
+}
+local SCORE_LIMIT = 30
+-- progi serii eliminacji (killstreaki): liczba eliminacji -> nagroda
+local STREAK_TIERS = {
+	[3] = "UAV",
+	[5] = "AIRSTRIKE",
+	[7] = "OVERDRIVE",
+}
+
+-- // Dominacja (DOM)
+local DOM_SCORE_LIMIT = 100
+local DOM_ZONE_RADIUS = 11
+local TEAM_COLORS = {
+	ALPHA = Color3.fromRGB(255, 140, 0),
+	BRAVO = Color3.fromRGB(60, 120, 255),
+	neutral = Color3.fromRGB(90, 90, 90),
+}
+local domFlags: {[string]: any} = {}
+local domLoopRunning = false
+
+local score = {ALPHA = 0, BRAVO = 0}
+local matchActive = false
+local matchMode = ""
+
+-- // Statystyki graczy w meczu (scoreboard: K/D/punkty)
+local playerStats: {[number]: any} = {}
+
+local function getStats(player: Player)
+	local st = playerStats[player.UserId]
+	if not st then
+		st = {Kills = 0, Deaths = 0, Score = 0, Streak = 0, Pending = nil}
+		playerStats[player.UserId] = st
+	end
+	return st
+end
+
+local function broadcastScore()
+	Remotes.MatchState:FireAllClients("Score", score, matchMode, matchActive)
+end
+
+-- // DOM: pomocnicze
+local function getFlagModels(): {[string]: any}
+	local map = getMapConfig()
+	local arena = map and workspace:FindFirstChild(map.Folder)
+	local domPoints = arena and arena:FindFirstChild("DomPoints")
+	local out = {}
+	if domPoints then
+		for _, m in ipairs(domPoints:GetChildren()) do
+			local letter = m:GetAttribute("Letter")
+			if letter then out[letter] = m end
+		end
+	end
+	return out
+end
+
+local function applyFlagVisual(letter: string, owner: string)
+	local m = getFlagModels()[letter]
+	if not m then return end
+	local color = TEAM_COLORS[owner] or TEAM_COLORS.neutral
+	local banner = m:FindFirstChild("Banner")
+	local pad = m:FindFirstChild("Pad")
+	if banner then banner.Color = color end
+	if pad then pad.Color = color end
+	m:SetAttribute("Owner", owner)
+end
+
+local function broadcastFlags()
+	local snapshot = {}
+	for id, f in pairs(domFlags) do
+		snapshot[id] = {Owner = f.Owner, Progress = f.Progress}
+	end
+	Remotes.MatchState:FireAllClients("Flags", snapshot)
+end
+
+local function countTeamInZone(pos: Vector3): (number, number)
+	local a, b = 0, 0
+	for _, plr in ipairs(Players:GetPlayers()) do
+		local char = plr.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		if hrp then
+			local flat = Vector3.new(hrp.Position.X - pos.X, 0, hrp.Position.Z - pos.Z)
+			if flat.Magnitude <= DOM_ZONE_RADIUS and math.abs(hrp.Position.Y - pos.Y) <= 14 then
+				local team = plr.Team
+				if team then
+					if team.Name == "ALPHA" then a += 1
+					elseif team.Name == "BRAVO" then b += 1 end
+				end
+			end
+		end
+	end
+	return a, b
+end
+
+local function endMatch()
+	matchActive = false
+	-- reset flag DOM
+	for id, f in pairs(domFlags) do
+		f.Owner = "neutral"
+		f.Progress = 0
+		applyFlagVisual(id, "neutral")
+	end
+	broadcastFlags()
+	local winner
+	if score.ALPHA > score.BRAVO then winner = "ALPHA"
+	elseif score.BRAVO > score.ALPHA then winner = "BRAVO"
+	else winner = "DRAW" end
+	Remotes.MatchState:FireAllClients("End", winner)
+	-- nagrody dla zwycięzców
+	local ps = _G.ProfileService
+	if ps and ps.GetProfile then
+		for _, plr in ipairs(Players:GetPlayers()) do
+			local profile = ps.GetProfile(plr)
+			if profile then
+				profile.Stats.Matches += 1
+				if plr.Team and plr.Team.Name == winner then
+					profile.Stats.Wins += 1
+					profile.Credits += 100
+					ps.addXP(plr, 200)
+				end
+			Remotes.ProfileUpdated:FireClient(plr, profile)
+			end
+		end
+	end
+	task.wait(8)
+	-- reset do nowego meczu
+	startMatch(matchMode)
+end
+
+local function domLoop()
+	if domLoopRunning then return end
+	domLoopRunning = true
+	local sinceTick = 0
+	while matchActive and matchMode == "DOM" do
+		task.wait(0.5)
+		-- przejmowanie flag
+		for id, f in pairs(domFlags) do
+			local a, b = countTeamInZone(f.Pos)
+			local dir = 0
+			if a > b then dir = 1 elseif b > a then dir = -1 end
+			if dir ~= 0 then
+				local target = dir > 0 and "ALPHA" or "BRAVO"
+				if f.Owner ~= target then
+					f.Progress += 25
+					if f.Progress >= 100 then
+						f.Owner = target
+						f.Progress = 0
+						applyFlagVisual(id, target)
+					end
+					broadcastFlags()
+				end
+			end
+		end
+		-- punktacja: +1 za flagę co 5 s
+		sinceTick += 0.5
+		if sinceTick >= 5 then
+			sinceTick = 0
+			local changed = false
+			for _, f in pairs(domFlags) do
+				if f.Owner ~= "neutral" then
+					score[f.Owner] += 1
+					changed = true
+				end
+			end
+			if changed then
+				broadcastScore()
+				if score.ALPHA >= DOM_SCORE_LIMIT or score.BRAVO >= DOM_SCORE_LIMIT then
+					task.spawn(endMatch)
+					break
+				end
+			end
+		end
+	end
+	domLoopRunning = false
+end
+
+function startMatch(mode: string, mapId: string?)
+	matchMode = mode
+	if mapId then currentMapId = mapId end
+	local map = getMapConfig()
+	local alphaSpawn = (map and map.TeamSpawns and map.TeamSpawns.ALPHA) or ARENA_ALPHA_SPAWN
+	local bravoSpawn = (map and map.TeamSpawns and map.TeamSpawns.BRAVO) or ARENA_BRAVO_SPAWN
+	matchActive = true
+	score = {ALPHA = 0, BRAVO = 0}
+	table.clear(playerStats)
+	-- wyczyść HUD killstreaków u klientów
+	Remotes.Killstreak:FireAllClients(nil, 0)
+	-- przydział drużyn (tylko gracze wystąpieni w MP)
+	local players = Players:GetPlayers()
+	local alpha = game:GetService("Teams"):FindFirstChild("ALPHA")
+	local bravo = game:GetService("Teams"):FindFirstChild("BRAVO")
+	if not alpha or not bravo then return end
+	local idx = 0
+	for _, plr in ipairs(players) do
+		if plr:GetAttribute("DeployedMode") == "MP" then
+			idx += 1
+			if idx % 2 == 1 then
+				plr.Team = alpha
+			else
+				plr.Team = bravo
+			end
+			-- teleport na spawn
+			local char = plr.Character
+			if char then
+				char:PivotTo(CFrame.new(idx % 2 == 1 and alphaSpawn or bravoSpawn))
+			end
+		end
+	end
+	Remotes.MatchState:FireAllClients("Start", mode)
+
+	-- inicjalizacja flag DOM (A startowo ALPHA, C startowo BRAVO, B neutralna)
+	local flagPos = (map and map.FlagPositions) or {}
+	for id, pos in pairs(flagPos) do
+		local owner = "neutral"
+		if id == "A" then owner = "ALPHA" elseif id == "C" then owner = "BRAVO" end
+		domFlags[id] = {Pos = pos, Owner = owner, Progress = 0}
+		applyFlagVisual(id, owner)
+	end
+	broadcastFlags()
+	if mode == "DOM" then
+		task.spawn(domLoop)
+	end
+
+	broadcastScore()
+	print("[MatchService] Mecz " .. mode .. " rozpoczęty")
+end
+
+local function onKill(killer, victim)
+	if not matchActive then return end
+	-- statystyki meczu (scoreboard)
+	local kStats = getStats(killer)
+	kStats.Kills += 1
+	kStats.Score += 100
+	-- seria eliminacji (killstreak): +1 za eliminiację, nagroda na progu
+	kStats.Streak = (kStats.Streak or 0) + 1
+	local tier = STREAK_TIERS[kStats.Streak]
+	if tier then
+		kStats.Pending = tier
+		kStats.Score += 50
+		Remotes.Killstreak:FireClient(killer, tier, kStats.Streak)
+	end
+	-- śmierć kończy serię ofiary (utrata nieaktywnej nagrody)
+	local vStats = getStats(victim)
+	vStats.Deaths += 1
+	vStats.Streak = 0
+	if vStats.Pending then
+		vStats.Pending = nil
+		Remotes.Killstreak:FireClient(victim, nil, 0)
+	end
+	local team = killer.Team
+	if team and score[team.Name] ~= nil then
+		score[team.Name] += 1
+		broadcastScore()
+		local limit = MODE_LIMITS[matchMode] or SCORE_LIMIT
+		if score[team.Name] >= limit then
+			task.spawn(endMatch)
+		end
+	end
+end
+
+-- respawn graczy w bazie drużyny (tylko jeśli gracz nadal wystąpiony w MP)
+local function setupRespawn(player: Player)
+	player.CharacterAdded:Connect(function(char)
+		if matchActive and player:GetAttribute("DeployedMode") == "MP" then
+			task.wait(0.1)
+			local map = getMapConfig()
+			local alphaSpawn = (map and map.TeamSpawns and map.TeamSpawns.ALPHA) or ARENA_ALPHA_SPAWN
+			local bravoSpawn = (map and map.TeamSpawns and map.TeamSpawns.BRAVO) or ARENA_BRAVO_SPAWN
+			local team = player.Team
+			if team and team.Name == "BRAVO" then
+				char:PivotTo(CFrame.new(bravoSpawn))
+			else
+				char:PivotTo(CFrame.new(alphaSpawn))
+			end
+		end
+	end)
+end
+
+Players.PlayerAdded:Connect(setupRespawn)
+for _, p in ipairs(Players:GetPlayers()) do setupRespawn(p) end
+
+_G.MatchService = {
+	onKill = onKill,
+	startMatch = startMatch,
+	setMap = function(mapId: string)
+		if GameConfig.GetMap(mapId) then currentMapId = mapId end
+	end,
+	isActive = function() return matchActive end,
+	getScore = function() return score end,
+	-- killstreaki: info o serii gracza i odebranie nieaktywnej nagrody
+	getKillstreakInfo = function(player)
+		local st = playerStats[player.UserId]
+		if not st then return {Streak = 0, Pending = nil} end
+		return {Streak = st.Streak or 0, Pending = st.Pending}
+	end,
+	consumeKillstreak = function(player)
+		local st = playerStats[player.UserId]
+		if not st or not st.Pending then return nil end
+		local tier = st.Pending
+		st.Pending = nil
+		return tier
+	end,
+	getMapId = function() return currentMapId end,
+	-- dołączenie gracza do trwającego meczu (mniejsza drużyna + teleport)
+	joinPlayer = function(player)
+		if not matchActive then return end
+		local teams = game:GetService("Teams")
+		local alpha = teams:FindFirstChild("ALPHA")
+		local bravo = teams:FindFirstChild("BRAVO")
+		if not alpha or not bravo then return end
+		local aCount, bCount = 0, 0
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr.Team == alpha then aCount += 1
+			elseif plr.Team == bravo then bCount += 1 end
+		end
+		local team = (aCount <= bCount) and alpha or bravo
+		player.Team = team
+		local map = getMapConfig()
+		local spawnPos = (map and map.TeamSpawns and map.TeamSpawns[team.Name]) or Vector3.new(0, 3, 0)
+		local char = player.Character
+		if char then
+			char:PivotTo(CFrame.new(spawnPos))
+		end
+	end,
+}
+
+-- // Scoreboard: pełny snapshot na żądanie klienta (przytrzymanie Tab).
+-- Podczas meczu: statystyki bieżącego meczu; w lobby: statystyki zyciowe.
+Remotes.GetScoreboard.OnServerInvoke = function()
+	local ps = _G.ProfileService
+	local players = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		local st = playerStats[plr.UserId]
+		local profile = (ps and ps.GetProfile) and ps.GetProfile(plr) or nil
+		local lifeStats = (profile and profile.Stats) or {}
+		local team = plr.Team
+		table.insert(players, {
+			Name = plr.Name,
+			Team = (team and (team.Name == "ALPHA" or team.Name == "BRAVO")) and team.Name or nil,
+			Kills = matchActive and (st and st.Kills or 0) or (lifeStats.Kills or 0),
+			Deaths = matchActive and (st and st.Deaths or 0) or (lifeStats.Deaths or 0),
+			Score = st and st.Score or 0,
+			Level = (profile and profile.Level) or 1,
+		})
+	end
+	return {
+		Active = matchActive,
+		ModeId = matchMode,
+		MapId = currentMapId,
+		Score = score,
+		Players = players,
+	}
+end
+
+print("[MatchService] Aktywny")
